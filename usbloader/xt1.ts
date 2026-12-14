@@ -1,0 +1,35 @@
+// X-T1 5.52 transport facts, all hardware-proven on our X-T1 (code execution
+// through vtable[3] + Research(0x10), the debug byte 247, and the NAND dump in
+// nand-dump/dump-nand-full.js). Host-tool data only: none of this goes into
+// emulated peripheral code.
+
+export const XT1 = {
+  firmwareSha256: '4cf56ba6abb4298a844422c016289228bb0acce0a2ae2c6755c05fffb38e92db',
+  /** vtable[3], read by the diagnostic dispatcher as data, called by Research(0x10). */
+  vtableSlot: 0x0175cbc8,
+  /** Stock pointer held by vtable[3]. */
+  stockFn: 0x010e95b4,
+  researchCommand: 0x00450006,
+  researchTag: 0x10,
+  /** Free DRAM scratch (uncached alias), checked all-0xFF by diag-scratch-region.js. */
+  stubAddress: 0x60100000,
+  paramAddress: 0x60200000,
+  signatureAddress: 0x60300000,
+  signatureValue: 0xdeadbeef,
+  /** Configuration RAM byte that unlocks 0x200001 memory commands. */
+  debugOffset: 247,
+  configPageBytes: 256,
+  /** readSinglePacket: at most 248 useful bytes (hardware limit, CLAUDE.md). */
+  maxRead: 248,
+  /** writeSinglePacket chunk used by every proven tool. */
+  maxWrite: 256,
+  /** Scratch sizes this tool allows itself. */
+  stubCapacity: 0x1000,
+  paramCapacity: 0x4000,
+  /** DRAM is aliased uncached at +0x40000000 (mods.elf spill ranges use it). */
+  uncachedAlias: 0x40000000,
+  /** NAND routines: never a CALL target (CLAUDE.md, xt1-nand-read-transfer). */
+  forbiddenCalls: [0x008f6034, 0x008f5a14],
+} as const;
+
+export const toUncached = (address: number): number => (address | XT1.uncachedAlias) >>> 0;

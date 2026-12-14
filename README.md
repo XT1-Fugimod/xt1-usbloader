@@ -1,0 +1,243 @@
+# xt1-usbloader: RAM-only x70view mods on a stock Fujifilm X-T1 5.52
+
+This repository holds the USB loader we used to run x70view mods on a real X-T1 (firmware 5.52) and the NAND backup tool we ran before it. It contains no firmware, image, dump, photo or log. You build the image yourself from the x70view PRs and decode the stock references from the public update file.
+
+Read the whole file once before you plug in the camera.
+
+## Contents
+
+| Path | What |
+|---|---|
+| `nand-dump/dump-nand-full.js` | Full 128 MiB NAND backup, read only. Plain JavaScript on purpose: it is a script you paste into the console of the fujimod dev page. Its messages are in French. |
+| `usbloader/cli.ts` | The loader (TypeScript, run directly by Node). Stages: `inspect`, `probe`, `upload`, `ping`, `init`, `hooks`, `unhook`, `verify`, `load`, `watch`, `journal`. |
+| `usbloader/browser-relay.ts`, `relay.ts` | The camera transport: the dev page relays single packets between WebUSB and the CLI over loopback HTTP. All loader logic stays in the CLI. |
+| `usbloader/nand-compare.ts` | Offline comparison of two NAND reads (step 0). |
+| `usbloader/load-all.sh`, `watch.sh` (+ `.cmd` for Windows) | Launchers for `load` and `watch`. |
+| `usbloader/test/` | Offline tests on synthetic data and a simulated camera. |
+
+## 1. Scope
+
+**RAM only.** Nothing is ever written to NAND or flash. The loader writes:
+- the image regions into DRAM: `0x01d40000` (size up to `0x188000`) and the spill region at `0x3ff78000`;
+- a small stub, its parameter block and a signature word in scratch DRAM;
+- `vtable[3]` at `0x0175cbc8`, for the duration of one Research(0x10) call, restored in a `finally` and read back;
+- configuration RAM byte 247 (the debug flag that enables memory read/write), restored to its previous value on exit;
+- the hook words (368 in our image), each checked to hold its stock `old` value before `new` is written.
+
+**A battery pull returns the camera to stock.** The OFF/ON switch does NOT clear the RAM: after OFF/ON we still found 242 of the 368 hook words in place, a half-loaded state. Always pull the battery before a new load and to go back to stock.
+
+**Settings (NVRAM).** The camera saves its own settings as usual, including settings you change while the mods are loaded. In an emulator test, loading the mods changed 0 NVRAM bytes; a session of use changed 21 bytes, all inside stock settings ranges, and the stock firmware then booted normally, with and without a card, over two cycles. The added films are never written into the stock 4-bit film field (PROVIA is left there). The `probe` stage saves the 4 KiB NVRAM image (`0x00c27d64`) as a snapshot, so you have a copy before your first load.
+
+**What we validated, on one X-T1 body, firmware 5.52:**
+- 2026-12-04 and 2026-12-11: two full NAND reads, compared page by page (step 0).
+- 2026-12-12: read-only probes in service and normal mode. The mod regions `0x1d40000..0x1ec8000` and `0x3ff78000..` stayed untouched (all `0xFF`) through MENU, Q, half-press, JPEG, RAW, playback with zoom and Wi-Fi transfer. The range `0x3ff0c000..0x3ff78000` changes on REC and half-press (firmware DMA), which is why the spill region starts at `0x3ff78000`.
+- 2026-12-12: first warm load on the camera: upload with a byte-identical readback, `ping`, the three inits, then 368/368 hook words. The mods appear in MENU.
+- 2026-12-13: the film sims, recipes (checked in the EXIF maker notes), grain, halation, color chrome, clarity, tone curve, tone steps, extended noise reduction, light leaks, film borders, date stamp, pixel mapping, framing guideline, focus bracketing, matte, RAW conversion, and controls (AE-L and Fn1 assignments) worked on real JPEGs, with no freeze.
+- 2026-12-13/14: the `pr3463` read-only checks (step 1), stock and with the mods: same values.
+- 2026-12-14: the image rebuilt on upstream `main`, the base of #3697–#3700: recipes, monochrome, Classic Chrome, date stamp, borders and matte, no freeze.
+
+## 2. Prerequisites
+
+- **Node.js 23.6 or later** (we used 26.13). Node runs the `.ts` files directly; the loader has no runtime dependency. `npm install` in `usbloader/` is only needed for `npm run typecheck`.
+- **bash**: any bash on Linux or macOS; on Windows, Git Bash (not WSL). The `.cmd` launchers call `%ProgramFiles%\Git\bin\bash.exe`.
+- **A Chromium-based browser** (WebUSB).
+- **The fujimod dev page**, from `justjake/fujimod`:
+
+  ```sh
+  cd <fujimod>/apps/web
+  export FUJIMOD_JAVASCRIPT_PACKAGE=<fujimod>/bindings/javascript   # absolute path
+  pnpm run dev                                                      # open the URL it prints
+  ```
+
+  Set the same `FUJIMOD_JAVASCRIPT_PACKAGE` in the shell where you run the loader. The relay then adds `/@fs/<that path>/dist/index.js` to the places it looks for the fujimod module. `nand-dump/dump-nand-full.js` has the same fallback as an empty `FUJIMOD_FS` constant at its top, which you can fill in.
+
+**How the relay works.** Each CLI run (`load`, `watch`, `probe`…) starts a loopback server and prints one line:
+
+```js
+await import('http://127.0.0.1:8765/relay.mjs')
+```
+
+1. In the dev page, press **F5 first**. A module already imported is cached, so a second paste without a reload does nothing.
+2. Open the console (F12), paste the line, press Enter.
+3. The page opens the diagnostic session and runs the packets the CLI asks for: reads of 248 bytes or less, writes of 256 bytes or less, Research, and the debug byte. The CLI prints `camera page connected`.
+
+One paste per CLI run. `load` does the whole load in that one connection. Keep no other tool or tab connected to the camera. If the page reports that it cannot **open service session**, close every tab of the page, unplug and replug the USB cable, then F5 and paste again. You do not need to restart the camera. Use `--port` if 8765 is taken.
+
+**Local files.** Logs, snapshots and stock dumps stay out of git, under `xt1-private/` at the repository root by default:
+
+| Variable / option | Default | Use |
+|---|---|---|
+| `--log-dir`, `USBLOADER_LOG_DIR` | `xt1-private/logs` | stage logs (JSON), `watch-<date>.jsonl`, `snapshots/<date>/` of `probe`, the stage journal |
+| `--dump`, `USBLOADER_STOCK_BACKUP` | every `.bin` in `xt1-private/stock-backup` | optional RAM dumps of a running stock camera for `inspect` (`file@0xADDRESS`) |
+| `USBLOADER_PRIVATE_DIR` | `xt1-private` | parent of the two defaults above |
+| `--image`, `USBLOADER_IMAGE`, `IMG` (launchers) | none, required | the x70view image directory (step 2) |
+| `--stock-units`, `USBLOADER_STOCK_UNITS` | none | the decoded firmware directory (step 2) |
+
+## 3. Step 0: NAND backup (before anything else)
+
+A brick is permanent on the X-T1. Take a full NAND backup and validate it before you run any code on the camera. The loader never writes flash, and neither should you.
+
+1. Connect the camera in the diagnostic USB session the fujimod page uses. We ran the dump in service mode. Use a full battery.
+2. Open the dev page, F5, F12, and paste the **whole** content of `nand-dump/dump-nand-full.js` into the console.
+3. Choose the output file (`xt1-nand-128MiB.bin`). The script:
+   - sets the debug byte;
+   - uploads a small stub to `0x60100000`;
+   - for each batch of up to 31 pages, points `vtable[3]` at the stub, sends Research(0x10), restores `vtable[3]` at once, and reads the pages back from `0x41d40000` in packets of 248 bytes.
+
+   `vtable[3]` and the debug byte are restored again in a `finally`. The script never calls a NAND write or erase routine.
+4. It took about 86 minutes on our camera. If it freezes or stops, pull the battery, reconnect, paste again and choose the **same** file: it resumes from the last complete page.
+5. At the end it reports `DUMP COMPLET` (complete) and downloads `nand-dump-summary.json`. Page 0 must start with `55 AA FF 00 67 45 23 01` (the `magic: "OK"` field). Pages the NAND controller refuses are logged `BAD … ret=0x0000000a` and filled with `0xFF`. On our camera they were all erased pages (an ECC error on a blank page), all at page 20,864 or later.
+
+**Validate with a second, independent read.** Run the script again into a **new** file, ideally on another day, then compare:
+
+```sh
+node usbloader/nand-compare.ts xt1-nand-A.bin xt1-nand-B.bin
+```
+
+It classifies each 2048-byte page as identical, erased on one side, or data that differs. The backup is valid when both files are 134,217,728 bytes, both carry the page-0 magic, and **no** page holds different data on both sides (`VALIDATED`, exit 0). Some pages may legitimately be "erased on one side": the firmware rotates settings and log blocks. Our two reads a week apart gave 65,164 identical pages, 372 written-versus-erased pages in a few late blocks, and 0 data differences.
+
+Keep both files and their SHA-256 off the camera, in two places.
+
+## 4. Step 1: read-only checks (`watch --set pr3463`)
+
+These are the #3463 checks: submit semaphores `0xb3`/`0xb4`, worker slots `0xb6cc30`, pending mode `0xc46a98`, MOVDC `0x16562ec`/`0x16562f0`, and display instances `0xc62fa8`/`0xc62f68`. They need no image: this watch set reads stock firmware words only. Nothing is written except the debug byte, which is restored.
+
+1. Pull the battery, put it back, power on in **normal** mode on the shooting screen (REC). Set auto power-off to OFF. Rear LCD active.
+2. Plug in USB, then run:
+
+   ```sh
+   node usbloader/cli.ts watch --set pr3463 --transport camera --interval 1000 --duration 60
+   ```
+
+3. F5 in the dev page, paste the line, Enter. One line per second. Ctrl-C stops cleanly.
+4. During the 60 s:
+   - leave the camera idle on the rear LCD for about 15 s;
+   - switch VIEW MODE to the EVF (or use the eye sensor) for a few seconds, then back to the rear LCD;
+   - half-press the shutter once or twice.
+
+Expected stock output, idle on the rear LCD (from our stock run after a battery pull):
+
+```
+sem 0xb3:own1 avail=2/2 cfg=0,2,2,1 q-empty tbl-ok 0xb4:own1 avail=3/3 cfg=0,3,3,1 q-empty tbl-ok | slots 5a/c1,5b/c1,5c/c1,5d/c0,5e/c0 | ui=3 pend=0 sys=1 | movdc ec=4 f0=0x45970dc0 | lcd_init=1 lcd_irq=0x00000001 lcd=0 av=0 | IDLE-REC ok
+```
+
+- The semaphores, slots, `ui`, `pend` and `sys` stayed the same for all 59 samples.
+- **EVF active:** `lcd_init=0 lcd_irq=0x00000000 lcd=1`. Instance 1 at `0xc62efc + 0x58` is the rear LCD, and instance 0 is the EVF.
+- **Back on the rear LCD:** `lcd_init=1` again with a new non-zero `lcd_irq`, for example `0x0000042f`. The handle is an allocation counter that grows with every display switch, so only "non-zero" is meaningful.
+- **Half-press and display switches:** `movdc ec` moves through 1, 8, 3, 2 and back to 4. `f0` stays `0x45970dc0`.
+- Lines marked `not idle REC`, `Q-WAIT`, `UNBALANCED` or `TBL-DIFF` are worth a note; the first is expected during transitions.
+
+The full samples go to `xt1-private/logs/watch-<date>.jsonl`.
+
+**Side effect:** opening the diagnostic USB class stops the orientation sensor until a full power-off. See section 7.
+
+## 5. Step 2: build the 17-mod image
+
+The image comes from the stacked x70view PRs:
+- #3697 memory/runtime;
+- #3698 menus, Q and Fn, on #3697;
+- #3699 recipes, on #3698;
+- #3700 imaging, also on #3698.
+
+#3699 and #3700 touch disjoint files, so their union is the full image. In your x70view checkout:
+
+```sh
+git fetch origin pull/3699/head:xt1-552-recipes pull/3700/head:xt1-552-imaging
+git switch -c xt1-552-union xt1-552-imaging
+git merge --no-edit xt1-552-recipes
+```
+
+**Stock units.** `inspect` checks every hook's `old` word against the stock code. That code is decoded from the public update file `FWUP0005.DAT` 5.52 (42,599,472 bytes, SHA-256 `4cf56ba6abb4298a844422c016289228bb0acce0a2ae2c6755c05fffb38e92db`, the `source` of `firmware/xt1/5.52/firmware.json`). Decode it with the x70view registry:
+
+```sh
+git lfs pull --include='firmware/xt1/5.52/**'
+python3 tools/firmware_registry.py unpack xt1-552     # writes .tools/firmware/xt1-552/
+python3 tools/firmware_registry.py verify xt1-552
+```
+
+**Build** (17 mods; the region is the one we validated: the DRAM above the overlay area, below the firmware buffers at `0x1ed5800`):
+
+```sh
+python3 decomp/tools/mod.py build --target xt1-552 --region 0x1d40000:0x188000 \
+  --mod film-sims --mod film-grain --mod halation --mod color-chrome --mod clarity \
+  --mod tone-curve --mod tone-steps --mod noise-reduction --mod light-leaks \
+  --mod film-borders --mod recipes --mod date-stamp --mod matte --mod pixel-map \
+  --mod focus-bkt --mod framing-guideline --mod controls \
+  --out <prefix>
+```
+
+`mod.py` prints the path of the completed image directory: `manifest.json`, `region-01d40000.bin`, `mods.elf` and the rest. We built on Windows with our own wrapper; on Linux or macOS use the usual x70view environment. The #3700 description states that the union build is byte-identical to the image we ran on the camera.
+
+**Check before going further:**
+- The build log must show no `phase violation` warning, and `manifest.json` must have `"phase_violations": []`. A "phase violation … free (overlays)" once meant `free` was linked to an overlay function that loops forever in REC, and every capture with effects froze. #3697 fixes it (`free` = `0xb6af34`).
+- Run `inspect` (offline, no camera):
+
+  ```sh
+  node usbloader/cli.ts inspect --image <image dir> --stock-units <x70view>/.tools/firmware/xt1-552
+  ```
+
+  Every phase under `hooks.byPhase` must have `stockOk == total` (ours: startup 92/92, main 107/107, overlays 169/169; 368 in all), `hooks.failures` must be `[]`, and the last line must be `OK: log …` (exit 0). The warning `manifest live_safe=false (mode image)` is expected: the loader does the warm-load ordering itself. **Do not load an image that is not 100 % stockOk.**
+
+The optional offline tests against your image: `USBLOADER_IMAGE=<image dir> USBLOADER_STOCK_UNITS=<x70view>/.tools/firmware/xt1-552 npm test` in `usbloader/`.
+
+## 6. Step 3: load into RAM
+
+**Recommended first: a read-only `probe` of the target ranges** on the freshly booted camera. It also saves the NVRAM image:
+
+```sh
+node usbloader/cli.ts probe --image <image dir> --transport camera
+```
+
+The image regions must read `untouched (all 0xFF)` or `untouched (all 0x00)`. Stop if one reads `MIXED CONTENT`: the firmware may be using that range. Snapshots go to `xt1-private/logs/snapshots/<date>/`. After some use, a later `probe … --previous <that dir>` shows what changed.
+
+**Load:**
+
+1. **Pull the battery** (OFF/ON is not enough), put it back.
+2. **Insert the SD card BEFORE loading.** Recipes and focus bracketing need it at load time: without a card, a focus bracketing series stopped after one frame. Recipes are read from the card's `FUJIMOD` folder, in the x70view recipes format.
+3. Power on in normal mode, on the shooting screen. Auto power-off OFF.
+4. Plug in USB, then run:
+
+   ```sh
+   IMG=<image dir> bash usbloader/load-all.sh
+   # or: bash usbloader/load-all.sh --image <image dir>; on Windows: usbloader\load-all.cmd --image <dir>
+   ```
+
+5. F5 in the dev page, paste the line once. Wait for `LOAD DONE`, about 5 minutes (about 7,000 packets written and 7,600 read). Unplug USB and use the camera.
+
+**Stage order, enforced by the tool:**
+
+1. `upload`: writes the regions, reads everything back and compares the hashes. No execution.
+2. `ping`: runs the stub with no operation. This proves the execution path.
+3. `init` with `settings`, `screenon`, `background`: runs the image's boot inits through the stub. No hook is installed yet.
+4. `hooks` with `startup`, `main`, `overlays`:
+   - every word is checked to hold `old`, then `new` is written and read back, then the cache is synced;
+   - if any word holds neither `old` nor `new`, nothing is written.
+
+**Why inits before hooks:** on a warm load the stock firmware is already running, so a hooked word goes live at once. Some hooked words point at tables that only the inits build. For example, `ui_setting_code_tables[5]` points at the Q/Fn code table, which only the `background` init fills. With hooks first, the camera crashed on the first Q press in our emulator rehearsal. The tool refuses `hooks` until the three inits have run.
+
+**Every stub run**:
+- checks that `vtable[3]` holds the stock `0x010e95b4`;
+- points it at the stub and sends Research(0x10);
+- restores it in a `finally`, then reads it back. A run whose readback is not stock is reported as an error.
+
+The tool refuses to call the NAND read routine. Reads are 248 bytes or less (hardware limit). The bulk memory path is not used: it does not work on this body.
+
+After the load, `watch` with `IMG` set (`--set short`, `full`, `matte`, `focus` or `controls`) monitors the mods read-only.
+
+## 7. Freeze, or anything odd
+
+**Pull the battery.** Nothing persistent was written, so the camera comes back stock. Note the last line the CLI printed. Do not rely on OFF/ON: it keeps the RAM.
+
+Known, stock behaviour, not caused by the mods:
+- **Orientation sensor.** Opening the diagnostic USB class (the object whose `vtable[3]` we use) sends message `0x3701`, which stops the orientation sensor. Closing the class does not send the restart message `0x3700`. EVF auto-rotation therefore stays frozen until a full power-off, even after you unplug. We saw it with stock firmware too.
+- **Effect processing** takes 5–10 s with many effects (LED on). Before the effect arena moved to the libc heap (in #3697), switching to playback or the EVF during that time froze the camera. That is fixed in the current image. Waiting for the LED is still the safest.
+
+## 8. Known limits
+
+- **RAM only, so not persistent.** Reload after every battery pull (about 5 minutes). After OFF/ON, the RAM holds a partial state: pull the battery.
+- Validated on **one** X-T1 body, firmware 5.52. The loader refuses images built for another firmware.
+- **Not tested with the mods:** HDMI, movie recording, sleep and wake. Focus stacking is not ported.
+- **Fn FILM SIMULATION** stepping through the added films (#3698) was built and checked in the emulator. Our camera run with the previous build only cycled the 11 stock films, and the new build had not yet been tried on the camera at the time of writing.
+- **Transport speed.** Transfers are single packets (≤ 248 bytes read, ≤ 256 written), through a browser page. `upload` alone is about 7,000 writes.
+- **Emulator coverage.** The fujimod emulator has no USB path. Our warm-load rehearsal used a private emulator harness that is not included here. The offline tests (`npm test`) use a simulated camera.
+- **Tests.** `npm test` runs 42 tests: 3 are skipped unless you set `USBLOADER_IMAGE` and `USBLOADER_STOCK_UNITS`, or have `clang` and `llvm-objcopy` (or `LLVM_BIN`) for the stub-encoding check. `npm run typecheck` runs `tsc` (install with `npm install` first).

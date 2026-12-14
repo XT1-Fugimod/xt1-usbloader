@@ -1,0 +1,283 @@
+// usbloader: load an x70view mod image into X-T1 DRAM over USB, RAM only.
+// Nothing is ever written to NAND or flash; a battery pull returns to stock.
+//
+//   node usbloader/cli.ts <stage> --image <dir> [--transport sim|camera] [options]
+//
+// Stages, one per invocation, in this order (README.md, steps 1-3):
+//   inspect   offline: regions, hashes, hooks checked against stock units and RAM dumps
+//   probe     read-only: read the target DRAM (248-byte packets), snapshot, compare
+//             [--stride N] [--previous <snapshot dir>] [--hooks]
+//   upload    write the regions, read everything back, compare hashes. No execution
+//             [--skip-spill]
+//   ping      run the stub with no operation (proves the stub path)
+//   init      run the image's boot inits through the stub; no hook installed
+//             [--events settings,screenon,background] [--full-verify]
+//   hooks     check each word == old, write new, read back, cache sync; refused until
+//             all three init events ran (warm load: live words before inits crash)
+//             [--phases startup,main,overlays] [--dry-run] [--mode stub|debug-write]
+//   unhook    restore every installed word to old [--phases ...]
+//   verify    full readback of the regions [--uncached]
+//   journal   show the stage journal [--clear after a battery pull]
+//   watch     read-only monitor: samples core-1 jobs, still passes, effect arena
+//             (and with --set full the graphics heap) to <log-dir>/watch-<date>.jsonl
+//             [--interval ms (500)] [--duration s (60, 0 = until Ctrl-C)] [--set short|full|matte|focus|controls|pr3463]
+//             --set pr3463 reads stock firmware words only and runs without --image
+//   sim-pull  simulated battery pull (sim transport only)
+//
+// --transport camera serves http://127.0.0.1:<port>/relay.mjs; paste the printed
+// import line in the console of the FujiMod dev page (the URL `pnpm run dev` prints).
+//
+// Local files (never committed): logs and snapshots go to --log-dir, else
+// $USBLOADER_LOG_DIR, else <private>/logs; stock RAM dumps for inspect come from
+// --dump, else every .bin in $USBLOADER_STOCK_BACKUP, else <private>/stock-backup.
+// <private> is $USBLOADER_PRIVATE_DIR, else xt1-private/ at the repository root (git-ignored).
+import { existsSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { loadImage, type ModImage } from './image.ts';
+import { inspect } from './inspect.ts';
+import { journalPath, readJournal, StageLog } from './journal.ts';
+import { RelaySession } from './relay.ts';
+import { Memory, type CameraSession } from './session.ts';
+import { imageCallModel, SimCamera } from './sim.ts';
+import { EVENTS, hooks, init, PHASES, ping, probe, unhook, upload, verify, type Context, type InitEvent } from './stages.ts';
+import { loadDump, loadStockUnits, type StockReference } from './stock.ts';
+import { watch, WATCH_SETS, type WatchSet } from './watch.ts';
+
+/** <repository>/xt1-private: git-ignored home of logs, snapshots and stock dumps. */
+const PRIVATE_DIR = resolve(process.env.USBLOADER_PRIVATE_DIR || fileURLToPath(new URL('../xt1-private', import.meta.url)));
+const DEFAULT_DUMPS = resolve(process.env.USBLOADER_STOCK_BACKUP || join(PRIVATE_DIR, 'stock-backup'));
+const DEFAULT_LOGS = resolve(process.env.USBLOADER_LOG_DIR || join(PRIVATE_DIR, 'logs'));
+
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    image: { type: 'string', default: process.env.USBLOADER_IMAGE },
+    'stock-units': { type: 'string', default: process.env.USBLOADER_STOCK_UNITS },
+    dump: { type: 'string', multiple: true },
+    'log-dir': { type: 'string' },
+    transport: { type: 'string' },
+    port: { type: 'string', default: '8765' },
+    'sim-state': { type: 'string', default: join(tmpdir(), 'usbloader-sim') },
+    stride: { type: 'string', default: '1' },
+    previous: { type: 'string' },
+    hooks: { type: 'boolean', default: false },
+    'skip-spill': { type: 'boolean', default: false },
+    events: { type: 'string', default: EVENTS.join(',') },
+    'full-verify': { type: 'boolean', default: false },
+    phases: { type: 'string', default: PHASES.join(',') },
+    'dry-run': { type: 'boolean', default: false },
+    mode: { type: 'string', default: 'stub' },
+    uncached: { type: 'boolean', default: false },
+    clear: { type: 'boolean', default: false },
+    quiet: { type: 'boolean', default: false },
+    interval: { type: 'string', default: '500' },
+    duration: { type: 'string', default: '60' },
+    set: { type: 'string', default: 'short' },
+  },
+});
+
+const stage = positionals[0];
+const interrupt = new AbortController();
+const say = (line: string) => {
+  if (!values.quiet) process.stderr.write(line + '\n');
+};
+
+function stockReference(): StockReference {
+  const notes: string[] = [];
+  const units = values['stock-units'] ? loadStockUnits(values['stock-units']) : [];
+  if (!units.length) notes.push('no --stock-units: hook old values are checked against RAM dumps only');
+  const dumpSpecs = values.dump ?? (existsSync(DEFAULT_DUMPS) ? readdirSync(DEFAULT_DUMPS).filter((f) => f.endsWith('.bin')).map((f) => join(DEFAULT_DUMPS, f)) : []);
+  const dumps = dumpSpecs.map(loadDump);
+  return { units, dumps, notes };
+}
+
+/** Stand-in for watch --set pr3463 without --image: no regions, no hooks, no symbols. */
+function firmwareOnlyImage(): ModImage {
+  const r = { start: 0, stop: 0, records: 0, phase: 0 };
+  return {
+    dir: '(none: firmware-only watch set)',
+    target: 'xt1-552',
+    firmwareSha256: '',
+    builtUtc: '',
+    mods: [],
+    regions: [],
+    hooks: [],
+    sections: [],
+    init: { earlyCall: 0, runBootRange: 0, settings: r, screenOn: r, background: r, bootScreenOnDone: 0, initsLateState: 0, stackPeak: 0, stackOverflows: 0, stackRefused: 0 },
+    symbols: new Map(),
+    imageSha256: 'none',
+    warnings: [],
+  };
+}
+
+function list<T extends string>(text: string, allowed: readonly T[], what: string): T[] {
+  const items = text.split(',').map((s) => s.trim()).filter(Boolean);
+  for (const i of items) if (!allowed.includes(i as T)) throw new Error(`unknown ${what} ${i} (allowed: ${allowed.join(', ')})`);
+  return items as T[];
+}
+
+async function openTransport(image: ModImage): Promise<{ session: CameraSession; done: (failed: boolean) => Promise<void> }> {
+  if (values.transport === 'sim') {
+    const units = values['stock-units'] ? loadStockUnits(values['stock-units']) : [];
+    const s = image.symbols;
+    const spill = [
+      ['__x70mod_spill_bss_start', '__x70mod_spill_bss_end'],
+      ['__x70mod_spill_shared_start', '__x70mod_spill_shared_end'],
+    ]
+      .filter(([a, b]) => s.has(a) && s.has(b))
+      .map(([a, b]) => ({ start: s.get(a) as number, end: s.get(b) as number }));
+    const sim = new SimCamera(units, imageCallModel(image.init, spill));
+    const dir = values['sim-state'] as string;
+    if (sim.load(dir)) say(`simulated camera: state from ${dir}`);
+    else say(`simulated camera: fresh stock state (${dir})`);
+    return { session: sim, done: async () => sim.save(dir) };
+  }
+  if (values.transport === 'camera') {
+    const relay = new RelaySession(Number(values.port));
+    await relay.listen();
+    say('Camera transport. In the FujiMod dev page console (F5 first), with no other tool session open, paste:');
+    say(`  ${relay.snippet()}`);
+    const info = await relay.hello;
+    say(`camera page connected: ${JSON.stringify(info)}`);
+    return { session: relay, done: async () => relay.close() };
+  }
+  throw new Error('camera stages need --transport sim or --transport camera');
+}
+
+async function main(): Promise<number> {
+  if (!stage || stage === 'help') {
+    say('usage: node usbloader/cli.ts <inspect|probe|upload|ping|init|hooks|unhook|verify|load|watch|journal|sim-pull> --image <dir> [--transport sim|camera]');
+    return stage ? 0 : 2;
+  }
+  if (stage === 'sim-pull') {
+    const dir = values['sim-state'] as string;
+    rmSync(dir, { recursive: true, force: true });
+    say(`simulated battery pull: ${dir} cleared (DRAM back to stock)`);
+    return 0;
+  }
+  // The pr3463 watch set reads stock firmware words only: it needs no image.
+  const firmwareOnly = stage === 'watch' && values.set === 'pr3463' && !values.image;
+  if (!values.image && !firmwareOnly) throw new Error('--image <x70view image dir> is required (or USBLOADER_IMAGE)');
+  const image = firmwareOnly ? firmwareOnlyImage() : loadImage(values.image as string);
+  const logDir = values['log-dir'] ?? (values.transport === 'sim' ? join(values['sim-state'] as string, 'logs') : DEFAULT_LOGS);
+  const log = new StageLog(stage);
+  const common = { image: image.dir, imageSha256: image.imageSha256, transport: values.transport ?? 'offline' };
+
+  if (stage === 'journal') {
+    if (values.clear) rmSync(journalPath(logDir), { force: true });
+    console.log(JSON.stringify(readJournal(logDir, image.imageSha256), null, 1));
+    return 0;
+  }
+  if (stage === 'inspect') {
+    const { ok, report } = inspect(image, stockReference());
+    log.ok = ok;
+    log.result = report;
+    if (!ok) log.error = 'hook verification failed';
+    const path = log.write(logDir, common);
+    console.log(JSON.stringify(report, null, 1));
+    say(`${ok ? 'OK' : 'FAILED'}: log ${path}`);
+    return ok ? 0 : 1;
+  }
+
+  const stages: Record<string, (ctx: Context) => Promise<Record<string, unknown>>> = {
+    probe: (ctx) => probe(ctx, { stride: Math.max(1, Number(values.stride)), previous: values.previous, hooks: values.hooks as boolean }),
+    upload: (ctx) => upload(ctx, { skipSpill: values['skip-spill'] as boolean }),
+    ping: (ctx) => ping(ctx),
+    init: (ctx) => init(ctx, { events: list<InitEvent>(values.events as string, EVENTS, 'event'), fullVerify: values['full-verify'] as boolean }),
+    hooks: (ctx) => {
+      const mode = values.mode === 'debug-write' ? 'debug-write' : values.mode === 'stub' ? 'stub' : null;
+      if (!mode) throw new Error('--mode is stub or debug-write');
+      return hooks(ctx, { phases: list(values.phases as string, PHASES, 'phase'), dryRun: values['dry-run'] as boolean, mode });
+    },
+    unhook: (ctx) => unhook(ctx, { phases: list(values.phases as string, PHASES, 'phase') }),
+    verify: (ctx) => verify(ctx, { uncached: values.uncached as boolean }),
+    watch: (ctx) => {
+      const set = values.set as WatchSet;
+      if (!WATCH_SETS.includes(set)) throw new Error(`--set is ${WATCH_SETS.join(' or ')}`);
+      const intervalMs = Number(values.interval);
+      const durationMs = Number(values.duration) * 1000;
+      if (!(intervalMs >= 0) || !(durationMs >= 0)) throw new Error('--interval and --duration are non-negative numbers');
+      return watch(ctx, { set, intervalMs, durationMs, signal: interrupt.signal, onLine: (line) => process.stdout.write(line + '\n') });
+    },
+  };
+  if (stage === 'load') {
+    // One camera connection for the whole warm load, in the only safe order:
+    // upload, ping, init (all events), hooks (all phases). Starts from a clean
+    // journal (the camera must come from a battery pull). Stops at the first error.
+    rmSync(journalPath(logDir), { force: true });
+    const sequence: [string, (ctx: Context) => Promise<Record<string, unknown>>][] = [
+      ['upload', (ctx) => upload(ctx, { skipSpill: false })],
+      ['ping', (ctx) => ping(ctx)],
+      ['init', (ctx) => init(ctx, { events: [...EVENTS], fullVerify: false })],
+      ['hooks', (ctx) => hooks(ctx, { phases: [...PHASES], dryRun: false, mode: 'stub' })],
+    ];
+    const { session, done } = await openTransport(image);
+    let failed = false;
+    try {
+      for (const [name, step] of sequence) {
+        const slog = new StageLog(name);
+        const memory = new Memory(session);
+        say(`=== ${name}`);
+        try {
+          slog.result = await step({ image, memory, log: slog, logDir, progress: say });
+          slog.ok = true;
+        } catch (error) {
+          failed = true;
+          slog.error = error instanceof Error ? error.message : String(error);
+          const extra = (error as { result?: Record<string, unknown> }).result;
+          if (extra) slog.result = extra;
+        }
+        slog.result.io = { packetsRead: memory.packetsRead, packetsWritten: memory.packetsWritten };
+        const path = slog.write(logDir, common);
+        say(`${slog.ok ? 'OK' : 'FAILED'} ${name}: log ${path}${slog.error ? ` (${slog.error})` : ''}`);
+        if (failed) break;
+      }
+    } finally {
+      await done(failed);
+    }
+    say(failed ? 'LOAD FAILED: see the log above' : 'LOAD DONE: the mods are installed. Unplug USB and use the camera.');
+    return failed ? 1 : 0;
+  }
+  const run = stages[stage];
+  if (!run) throw new Error(`unknown stage ${stage}`);
+  if (stage === 'watch') {
+    // Ctrl-C ends the sampling after the read in flight; the finally below
+    // then restores the debug flag and closes the relay. A second Ctrl-C quits.
+    process.on('SIGINT', () => {
+      if (interrupt.signal.aborted) process.exit(130);
+      say('Ctrl-C: stopping after the current sample, closing the camera session...');
+      interrupt.abort();
+    });
+  }
+  const { session, done } = await openTransport(image);
+  const memory = new Memory(session);
+  let failed = false;
+  try {
+    log.result = await run({ image, memory, log, logDir, progress: say });
+    log.ok = true;
+  } catch (error) {
+    failed = true;
+    log.error = error instanceof Error ? error.message : String(error);
+    const extra = (error as { result?: Record<string, unknown> }).result;
+    if (extra) log.result = extra;
+  } finally {
+    log.result.io = { packetsRead: memory.packetsRead, packetsWritten: memory.packetsWritten, bytesRead: memory.bytesRead, bytesWritten: memory.bytesWritten };
+    log.result.allowedWrites = memory.allowedRanges().map((r) => `${r.why}`);
+    const path = log.write(logDir, common);
+    await done(failed);
+    console.log(JSON.stringify({ stage, ok: log.ok, error: log.error, ...log.result }, null, 1));
+    say(`${log.ok ? 'OK' : 'FAILED'}: log ${path}`);
+  }
+  return failed ? 1 : 0;
+}
+
+main().then(
+  (code) => process.exit(code),
+  (error) => {
+    process.stderr.write(`usbloader: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.exit(2);
+  },
+);

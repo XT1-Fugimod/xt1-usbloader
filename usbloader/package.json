@@ -1,0 +1,17 @@
+{
+  "name": "xt1-usbloader",
+  "private": true,
+  "type": "module",
+  "description": "RAM-only USB loader for x70view images on the Fujifilm X-T1 5.52 (TypeScript, run directly by Node >= 23.6)",
+  "engines": {
+    "node": ">=23.6"
+  },
+  "scripts": {
+    "test": "node --test --disable-warning=ExperimentalWarning test/",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^5.9.3"
+  }
+}

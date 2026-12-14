@@ -1,0 +1,12 @@
+node_modules/
+# Local, never committed: NAND backup, RAM dumps, logs, snapshots, images.
+xt1-private/
+*.bin
+*.elf
+*.jsonl
+*.DAT
+*.dat
+*.RAF
+*.JPG
+*.jpg
+*.png
