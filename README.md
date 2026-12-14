@@ -237,7 +237,7 @@ Known, stock behaviour, not caused by the mods:
 - **RAM only, so not persistent.** Reload after every battery pull (about 5 minutes). After OFF/ON, the RAM holds a partial state: pull the battery.
 - Validated on **one** X-T1 body, firmware 5.52. The loader refuses images built for another firmware.
 - **Not tested with the mods:** HDMI, movie recording, sleep and wake. Focus stacking is not ported.
-- **Fn FILM SIMULATION** stepping through the added films (#3698) was built and checked in the emulator. Our camera run with the previous build only cycled the 11 stock films, and the new build had not yet been tried on the camera at the time of writing.
+- **Fn FILM SIMULATION** stepping through all 21 films (#3698): validated on our camera with the rebased build. A JPEG taken on the first added film records FilmMode `0xf100`.
 - **Transport speed.** Transfers are single packets (≤ 248 bytes read, ≤ 256 written), through a browser page. `upload` alone is about 7,000 writes.
 - **Emulator coverage.** The fujimod emulator has no USB path. Our warm-load rehearsal used a private emulator harness that is not included here. The offline tests (`npm test`) use a simulated camera.
 - **Tests.** `npm test` runs 42 tests: 3 are skipped unless you set `USBLOADER_IMAGE` and `USBLOADER_STOCK_UNITS`, or have `clang` and `llvm-objcopy` (or `LLVM_BIN`) for the stub-encoding check. `npm run typecheck` runs `tsc` (install with `npm install` first).
