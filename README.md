@@ -37,7 +37,7 @@ Port status, mod availability on the X-T1 and firmware facts: https://github.com
 - 2026-12-13: the film sims, recipes (checked in the EXIF maker notes), grain, halation, color chrome, clarity, tone curve, tone steps, extended noise reduction, light leaks, film borders, date stamp, pixel mapping, framing guideline, focus bracketing, matte, RAW conversion, and controls (AE-L and Fn1 assignments) worked on real JPEGs, with no freeze.
 - 2026-12-13/14: the `pr3463` read-only checks (step 1), stock and with the mods: same values.
 - 2026-12-14: the image rebuilt on upstream `main`, the base of #3697–#3700: recipes, monochrome, Classic Chrome, date stamp, borders and matte, no freeze.
-- 2026-12-15: a 26-mod image (the 17 above plus hide-films, monochromatic-color, card-films, raw-view, color-space, grain-texture, smooth-skin, disposable, language-font-guard) loaded and ran with no freeze; grain size confirmed in the EXIF. A 35-mod image whose spill ran to `0x3ffeff62` lost USB during the upload: the spill now ends at `0x3ffcf000` (#3697).
+- 2026-12-15: a 26-mod image (the 17 above plus hide-films, monochromatic-color, card-films, raw-view, color-space, grain-texture, smooth-skin, disposable, language-font-guard) loaded and ran with no freeze, all nine working in use; grain size confirmed in the EXIF. A 35-mod image whose spill ran to `0x3ffeff62` lost USB during the upload: the spill now ends at `0x3ffcf000` (#3697).
 
 ## 2. Prerequisites
 
