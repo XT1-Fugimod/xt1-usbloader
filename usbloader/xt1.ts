@@ -28,6 +28,9 @@ export const XT1 = {
   paramCapacity: 0x4000,
   /** DRAM is aliased uncached at +0x40000000 (mods.elf spill ranges use it). */
   uncachedAlias: 0x40000000,
+  /** High spill window proven on the camera: a spill reaching 0x3ffeff62 dropped USB (2026-12-15). */
+  spillStart: 0x3ff78000,
+  spillEnd: 0x3ffcf000,
   /** NAND routines: never a CALL target (CLAUDE.md, xt1-nand-read-transfer). */
   forbiddenCalls: [0x008f6034, 0x008f5a14],
 } as const;

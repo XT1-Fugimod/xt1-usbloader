@@ -137,6 +137,9 @@ export function loadImage(dir: string): ModImage {
   const main = regions.find((r) => r.address === declaredRange.address);
   if (!main) throw new Error('manifest.region is not among manifest.regions');
   if (!contains(declaredRange, main)) throw new Error('main region exceeds its declared size');
+  for (const r of regions)
+    if (r.address >= XT1.spillStart && r.address + r.size > XT1.spillEnd)
+      throw new Error(`${r.name} ends at ${hex(r.address + r.size)}, past ${hex(XT1.spillEnd)}: the camera dropped USB there; rebuild with a smaller spill region`);
   for (const a of regions)
     for (const b of regions) if (a !== b && overlaps(a, b)) throw new Error(`regions ${a.name} and ${b.name} overlap`);
 
