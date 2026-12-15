@@ -18,7 +18,7 @@ Read the whole file once before you plug in the camera.
 ## 1. Scope
 
 **RAM only.** Nothing is ever written to NAND or flash. The loader writes:
-- the image regions into DRAM: `0x01d40000` (size up to `0x188000`) and the spill region at `0x3ff78000`;
+- the image regions into DRAM: `0x01d40000` (size up to `0x188000`) and the spill region `0x3ff78000..0x3ffcf000`. **Check that the spill file ends below `0x3ffcf000`** (`0x3ff78000` + size of `region-3ff78000.bin`): a spill reaching `0x3ffeff62` made the camera drop USB during the upload (2026-12-15);
 - a small stub, its parameter block and a signature word in scratch DRAM;
 - `vtable[3]` at `0x0175cbc8`, for the duration of one Research(0x10) call, restored in a `finally` and read back;
 - configuration RAM byte 247 (the debug flag that enables memory read/write), restored to its previous value on exit;
@@ -35,6 +35,7 @@ Read the whole file once before you plug in the camera.
 - 2026-12-13: the film sims, recipes (checked in the EXIF maker notes), grain, halation, color chrome, clarity, tone curve, tone steps, extended noise reduction, light leaks, film borders, date stamp, pixel mapping, framing guideline, focus bracketing, matte, RAW conversion, and controls (AE-L and Fn1 assignments) worked on real JPEGs, with no freeze.
 - 2026-12-13/14: the `pr3463` read-only checks (step 1), stock and with the mods: same values.
 - 2026-12-14: the image rebuilt on upstream `main`, the base of #3697–#3700: recipes, monochrome, Classic Chrome, date stamp, borders and matte, no freeze.
+- 2026-12-15: a 26-mod image (the 17 above plus hide-films, monochromatic-color, card-films, raw-view, color-space, grain-texture, smooth-skin, disposable, language-font-guard) loaded and ran with no freeze; grain size confirmed in the EXIF. A 35-mod image whose spill ran to `0x3ffeff62` lost USB during the upload: the spill now ends at `0x3ffcf000` (#3697).
 
 ## 2. Prerequisites
 
