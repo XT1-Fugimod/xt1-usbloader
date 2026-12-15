@@ -5,6 +5,7 @@ This repository holds the USB loader we used to run x70view mods on a real X-T1 
 Read the whole file once before you plug in the camera.
 
 Port status, mod availability on the X-T1 and firmware facts: https://github.com/justjake/x70view/issues/3872
+Building the image natively on Windows (no WSL): https://github.com/XT1-Fugimod/xt1-windows-build
 
 ## Contents
 
