@@ -242,3 +242,7 @@ Known, stock behaviour, not caused by the mods:
 - **Transport speed.** Transfers are single packets (≤ 248 bytes read, ≤ 256 written), through a browser page. `upload` alone is about 7,000 writes.
 - **Emulator coverage.** The fujimod emulator has no USB path. Our warm-load rehearsal used a private emulator harness that is not included here. The offline tests (`npm test`) use a simulated camera.
 - **Tests.** `npm test` runs 42 tests: 3 are skipped unless you set `USBLOADER_IMAGE` and `USBLOADER_STOCK_UNITS`, or have `clang` and `llvm-objcopy` (or `LLVM_BIN`) for the stub-encoding check. `npm run typecheck` runs `tsc` (install with `npm install` first).
+
+## License
+
+MIT, see [LICENSE](LICENSE). Use at your own risk: a brick is permanent on the X-T1, so take and validate the NAND backup first.
