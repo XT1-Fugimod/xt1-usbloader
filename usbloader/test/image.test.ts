@@ -63,3 +63,25 @@ test('hook verification: a word nothing covers fails', () => {
   assert.equal(r.failures.length, 1);
   assert.match(r.failures[0], /no stock unit/);
 });
+
+test('a region outside the RAM proven on the camera is refused', async () => {
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { XT1 } = await import('../xt1.ts');
+  const { sha256 } = await import('../util.ts');
+  const write = (regions: { address: number; size: number; zero?: boolean }[]): string => {
+    const dir = mkdtempSync(join(tmpdir(), 'xt1-img-'));
+    const rows = regions.map((r) => {
+      const file = `region-${r.address.toString(16)}.bin`;
+      const bytes = new Uint8Array(r.size);
+      writeFileSync(join(dir, file), bytes);
+      return { name: file, address: `0x${r.address.toString(16)}`, size: r.size, file, sha256: sha256(bytes), initialization: r.zero ? 'runtime-zero' : undefined };
+    });
+    const manifest = { target: 'xt1-552', firmware_sha256: XT1.firmwareSha256, mode: 'image', region: { address: '0x01d40000', size: '0x188000' }, regions: rows };
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
+    return dir;
+  };
+  assert.throws(() => loadImage(write([{ address: 0x01d40000, size: 0x100 }, { address: 0x004d0000, size: 0x100, zero: true }])), /outside the RAM proven free/);
+  assert.throws(() => loadImage(write([{ address: 0x01d40000, size: 0x100 }, { address: 0x3ff70000, size: 0x100, zero: true }])), /outside the RAM proven free/);
+});

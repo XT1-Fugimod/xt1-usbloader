@@ -6,7 +6,7 @@
 // Stages, one per invocation, in this order (README.md, steps 1-3):
 //   inspect   offline: regions, hashes, hooks checked against stock units and RAM dumps
 //   probe     read-only: read the target DRAM (248-byte packets), snapshot, compare
-//             [--stride N] [--previous <snapshot dir>] [--hooks]
+//             [--stride N] [--previous <snapshot dir>] [--hooks] [--candidates]
 //   upload    write the regions, read everything back, compare hashes. No execution
 //             [--skip-spill]
 //   ping      run the stub with no operation (proves the stub path)
@@ -23,6 +23,10 @@
 //             [--interval ms (500)] [--duration s (60, 0 = until Ctrl-C)] [--set short|full|matte|focus|controls|pr3463]
 //             --set pr3463 reads stock firmware words only and runs without --image
 //   sim-pull  simulated battery pull (sim transport only)
+//
+// --transcript <file> (or USBLOADER_TRANSCRIPT) records every camera primitive
+// of the run (op, address, length, data or its SHA-256, reply) to a JSON file,
+// written at the end even when the run fails. Off by default.
 //
 // --transport camera serves http://127.0.0.1:<port>/relay.mjs; paste the printed
 // import line in the console of the FujiMod dev page (the URL `pnpm run dev` prints).
@@ -43,6 +47,9 @@ import { RelaySession } from './relay.ts';
 import { Memory, type CameraSession } from './session.ts';
 import { imageCallModel, SimCamera } from './sim.ts';
 import { EVENTS, hooks, init, PHASES, ping, probe, unhook, upload, verify, type Context, type InitEvent } from './stages.ts';
+import { runLoad } from './load.ts';
+import { TranscriptRecorder } from './transcript.ts';
+import { XT1 } from './xt1.ts';
 import { loadDump, loadStockUnits, type StockReference } from './stock.ts';
 import { watch, WATCH_SETS, type WatchSet } from './watch.ts';
 
@@ -64,6 +71,7 @@ const { values, positionals } = parseArgs({
     stride: { type: 'string', default: '1' },
     previous: { type: 'string' },
     hooks: { type: 'boolean', default: false },
+    candidates: { type: 'boolean', default: false },
     'skip-spill': { type: 'boolean', default: false },
     events: { type: 'string', default: EVENTS.join(',') },
     'full-verify': { type: 'boolean', default: false },
@@ -76,6 +84,7 @@ const { values, positionals } = parseArgs({
     interval: { type: 'string', default: '500' },
     duration: { type: 'string', default: '60' },
     set: { type: 'string', default: 'short' },
+    transcript: { type: 'string', default: process.env.USBLOADER_TRANSCRIPT },
   },
 });
 
@@ -119,7 +128,30 @@ function list<T extends string>(text: string, allowed: readonly T[], what: strin
   return items as T[];
 }
 
+let recorder: TranscriptRecorder | undefined;
+
+/** The camera transport, wrapped by the transcript recorder when one is asked for. */
 async function openTransport(image: ModImage): Promise<{ session: CameraSession; done: (failed: boolean) => Promise<void> }> {
+  const opened = await openRawTransport(image);
+  const path = values.transcript;
+  if (!path) return opened;
+  recorder = new TranscriptRecorder(opened.session, { transport: String(values.transport), imageSha256: image.imageSha256, maxRead: XT1.maxRead, maxWrite: XT1.maxWrite });
+  recorder.stage = stage;
+  const rec = recorder;
+  return {
+    session: rec,
+    done: async (failed) => {
+      try {
+        await opened.done(failed);
+      } finally {
+        rec.write(resolve(path));
+        say(`transcript: ${rec.ops.length} op(s) in ${resolve(path)}`);
+      }
+    },
+  };
+}
+
+async function openRawTransport(image: ModImage): Promise<{ session: CameraSession; done: (failed: boolean) => Promise<void> }> {
   if (values.transport === 'sim') {
     const units = values['stock-units'] ? loadStockUnits(values['stock-units']) : [];
     const s = image.symbols;
@@ -183,7 +215,7 @@ async function main(): Promise<number> {
   }
 
   const stages: Record<string, (ctx: Context) => Promise<Record<string, unknown>>> = {
-    probe: (ctx) => probe(ctx, { stride: Math.max(1, Number(values.stride)), previous: values.previous, hooks: values.hooks as boolean }),
+    probe: (ctx) => probe(ctx, { stride: Math.max(1, Number(values.stride)), previous: values.previous, hooks: values.hooks as boolean, candidates: values.candidates as boolean }),
     upload: (ctx) => upload(ctx, { skipSpill: values['skip-spill'] as boolean }),
     ping: (ctx) => ping(ctx),
     init: (ctx) => init(ctx, { events: list<InitEvent>(values.events as string, EVENTS, 'event'), fullVerify: values['full-verify'] as boolean }),
@@ -208,33 +240,10 @@ async function main(): Promise<number> {
     // upload, ping, init (all events), hooks (all phases). Starts from a clean
     // journal (the camera must come from a battery pull). Stops at the first error.
     rmSync(journalPath(logDir), { force: true });
-    const sequence: [string, (ctx: Context) => Promise<Record<string, unknown>>][] = [
-      ['upload', (ctx) => upload(ctx, { skipSpill: false })],
-      ['ping', (ctx) => ping(ctx)],
-      ['init', (ctx) => init(ctx, { events: [...EVENTS], fullVerify: false })],
-      ['hooks', (ctx) => hooks(ctx, { phases: [...PHASES], dryRun: false, mode: 'stub' })],
-    ];
     const { session, done } = await openTransport(image);
-    let failed = false;
+    let failed = true;
     try {
-      for (const [name, step] of sequence) {
-        const slog = new StageLog(name);
-        const memory = new Memory(session);
-        say(`=== ${name}`);
-        try {
-          slog.result = await step({ image, memory, log: slog, logDir, progress: say });
-          slog.ok = true;
-        } catch (error) {
-          failed = true;
-          slog.error = error instanceof Error ? error.message : String(error);
-          const extra = (error as { result?: Record<string, unknown> }).result;
-          if (extra) slog.result = extra;
-        }
-        slog.result.io = { packetsRead: memory.packetsRead, packetsWritten: memory.packetsWritten };
-        const path = slog.write(logDir, common);
-        say(`${slog.ok ? 'OK' : 'FAILED'} ${name}: log ${path}${slog.error ? ` (${slog.error})` : ''}`);
-        if (failed) break;
-      }
+      failed = !(await runLoad({ image, session, logDir, say, common, onStage: (name) => recorder && (recorder.stage = name) }));
     } finally {
       await done(failed);
     }

@@ -142,6 +142,9 @@ export function loadImage(dir: string): ModImage {
       throw new Error(`${r.name} ends at ${hex(r.address + r.size)}, past ${hex(XT1.spillEnd)}: the camera dropped USB there; rebuild with a smaller spill region`);
   for (const a of regions)
     for (const b of regions) if (a !== b && overlaps(a, b)) throw new Error(`regions ${a.name} and ${b.name} overlap`);
+  for (const r of regions)
+    if (!XT1.provenRam.some((p) => contains(p, r)))
+      throw new Error(`${r.name} (${hex(r.address)}..${hex(r.address + r.size)}) is outside the RAM proven free on the camera; prove it with probe --candidates, then add it to XT1.provenRam`);
 
   const hooks: HookWord[] = (manifest.words as Json[]).map((w) => ({
     address: parseNumber(w.address as string),

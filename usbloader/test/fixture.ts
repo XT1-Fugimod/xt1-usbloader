@@ -11,7 +11,7 @@ import type { Context } from '../stages.ts';
 import { sha256 } from '../util.ts';
 
 export const MAIN = 0x01d40000;
-export const SPILL = 0x3ff0d000;
+export const SPILL = 0x3ff78000; // inside XT1.provenRam (0x3ff0d000.. is the REC/S1 DMA zone)
 export const CODE_BASE = 0x00800000;
 
 export function stockCode(): StockBlock {

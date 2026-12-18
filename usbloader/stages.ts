@@ -91,9 +91,22 @@ export const WATCH: readonly { name: string; address: number; size: number }[] =
   { name: 'code-base', address: 0x00840000, size: 248 },
 ];
 
+/** RAM candidates for more mod space (offline scan, 2026-12-18). Read-only;
+ *  a range is free only if a later probe is byte-identical after camera use. */
+export const RAM_CANDIDATES: readonly { name: string; address: number; size: number }[] = [
+  { name: 'cand-located-0', address: 0x004d0000, size: 0x30000 },     // upstream target region, cold boot to REC
+  { name: 'cand-post-bss', address: 0x0193b000, size: 0x5000 },       // after section 5 BSS
+  { name: 'cand-pre-text', address: 0x022fd800, size: 0xe0000 },      // config end .. text raster
+  { name: 'cand-ovl-gap0', address: 0x01a8a000, size: 0x16000 },      // overlay arena padding, expect 0x00
+  { name: 'cand-ovl-gap2', address: 0x01abe000, size: 0x2000 },
+  { name: 'cand-ovl-tail', address: 0x01d3e000, size: 0x2000 },
+];
+
 export interface ProbeOptions {
   /** Read only every Nth packet (1 = everything). */
   stride: number;
+  /** Also snapshot RAM_CANDIDATES. */
+  candidates?: boolean;
   /** Directory of a previous probe's snapshots to compare with. */
   previous?: string;
   hooks: boolean;
@@ -134,6 +147,7 @@ export async function probe(ctx: Context, opts: ProbeOptions): Promise<Record<st
       // Read-only watch ranges from our memory-region audit: they are
       // snapshotted so a later probe (--previous) shows what the firmware changed.
       ...WATCH.map((w) => ({ name: w.name, range: { address: w.address, size: w.size }, image: null })),
+      ...(opts.candidates ? RAM_CANDIDATES : []).map((w) => ({ name: w.name, range: { address: w.address, size: w.size }, image: null })),
     ];
     const reports: RangeReport[] = [];
     for (const { name, range, image } of ranges) {
