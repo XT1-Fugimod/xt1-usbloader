@@ -18,6 +18,8 @@ interface Pending {
 }
 
 const OP_TIMEOUT_MS = 60_000;
+/** USB transfer timeout the page opens its session with, unless a stage asks for longer. */
+export const DEFAULT_TRANSFER_TIMEOUT_MS = 5_000;
 
 /** Vite dev-server URL of <package>/dist/index.js for an absolute package path, or '' when none is given. */
 export function fujimodFsUrl(pkg: string | undefined): string {
@@ -36,9 +38,14 @@ export class RelaySession implements CameraSession {
   private helloResolve?: (info: Record<string, unknown>) => void;
   readonly hello: Promise<Record<string, unknown>>;
   readonly port: number;
+  readonly transferTimeoutMs: number;
+  private readonly opTimeoutMs: number;
 
-  constructor(port: number) {
+  constructor(port: number, opts: { transferTimeoutMs?: number } = {}) {
     this.port = port;
+    this.transferTimeoutMs = opts.transferTimeoutMs ?? DEFAULT_TRANSFER_TIMEOUT_MS;
+    // The relay must outwait the USB transfer it relays.
+    this.opTimeoutMs = Math.max(OP_TIMEOUT_MS, this.transferTimeoutMs + 30_000);
     this.hello = new Promise((resolve) => (this.helloResolve = resolve));
   }
 
@@ -72,7 +79,8 @@ export class RelaySession implements CameraSession {
         const source = readFileSync(fileURLToPath(new URL('./browser-relay.ts', import.meta.url)), 'utf8');
         const code = stripTypeScriptTypes(source)
           .replace('__RELAY_BASE__', `http://127.0.0.1:${this.port}`)
-          .replace("'__FUJIMOD_FS__'", () => JSON.stringify(fujimodFsUrl(process.env.FUJIMOD_JAVASCRIPT_PACKAGE)));
+          .replace("'__FUJIMOD_FS__'", () => JSON.stringify(fujimodFsUrl(process.env.FUJIMOD_JAVASCRIPT_PACKAGE)))
+          .replace('__RELAY_TRANSFER_TIMEOUT_MS__', String(this.transferTimeoutMs));
         return void res.writeHead(200, { 'content-type': 'text/javascript' }).end(code);
       }
       if (url.pathname === '/hello' && req.method === 'POST') {
@@ -94,8 +102,8 @@ export class RelaySession implements CameraSession {
         this.inflight.set(p.id, p);
         p.timer = setTimeout(() => {
           this.inflight.delete(p.id);
-          p.reject(new Error(`no answer from the camera page after ${OP_TIMEOUT_MS / 1000}s (frozen camera?)`));
-        }, OP_TIMEOUT_MS);
+          p.reject(new Error(`no answer from the camera page after ${this.opTimeoutMs / 1000}s (frozen camera?)`));
+        }, this.opTimeoutMs);
         return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: p.id, ...p.op }));
       }
       const payload = /^\/payload\/(\d+)$/.exec(url.pathname);

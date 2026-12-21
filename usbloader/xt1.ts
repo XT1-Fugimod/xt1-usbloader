@@ -37,6 +37,10 @@ export const XT1 = {
   provenRam: [
     { name: 'main', address: 0x01d40000, size: 0x188000 },
     { name: 'spare-high', address: 0x3ff78000, size: 0x3ffcf000 - 0x3ff78000 },
+    // 2026-12-19: unchanged byte for byte after S1, JPEG, RAW+JPEG, burst, playback+zoom,
+    // MENU/Q, 30 s movie, in-camera RAW conversion, panorama, Wi-Fi (probe --candidates).
+    { name: 'located-0', address: 0x004d0000, size: 0x30000 },
+    { name: 'pre-text', address: 0x022fe000, size: 0x023dd000 - 0x022fe000 },
   ],
   /** NAND routines: never a CALL target (CLAUDE.md, xt1-nand-read-transfer). */
   forbiddenCalls: [0x008f6034, 0x008f5a14],

@@ -82,6 +82,6 @@ test('a region outside the RAM proven on the camera is refused', async () => {
     writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
     return dir;
   };
-  assert.throws(() => loadImage(write([{ address: 0x01d40000, size: 0x100 }, { address: 0x004d0000, size: 0x100, zero: true }])), /outside the RAM proven free/);
+  assert.throws(() => loadImage(write([{ address: 0x01d40000, size: 0x100 }, { address: 0x00600000, size: 0x100, zero: true }])), /outside the RAM proven free/);
   assert.throws(() => loadImage(write([{ address: 0x01d40000, size: 0x100 }, { address: 0x3ff70000, size: 0x100, zero: true }])), /outside the RAM proven free/);
 });

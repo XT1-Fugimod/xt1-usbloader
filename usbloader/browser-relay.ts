@@ -8,6 +8,8 @@
 const BASE = '__RELAY_BASE__';
 /** Vite /@fs/ URL of the fujimod JavaScript package, from $FUJIMOD_JAVASCRIPT_PACKAGE when relay.ts started ('' if unset). */
 const FUJIMOD_FS: string = '__FUJIMOD_FS__';
+// Filled by relay.ts: 5000 ms unless the stage asked for longer (bridge-test: >= 20 s).
+const TRANSFER_TIMEOUT_MS = Number('__RELAY_TRANSFER_TIMEOUT_MS__') || 5000;
 const MAX_READ = 248;
 const MAX_WRITE = 256;
 const log = (...a: unknown[]) => console.log('%c[usbloader]', 'color:#1565C0;font-weight:bold', ...a);
@@ -61,11 +63,11 @@ async function main(): Promise<void> {
   await device.open();
   const interfaces = await device.interfaces();
   const limits = new usb.FirmwareLimits(16384, 16384, 256, 4096);
-  const options = new usb.TransferOptions(5000, 65536);
+  const options = new usb.TransferOptions(TRANSFER_TIMEOUT_MS, 65536);
   const session = await device.acquireSession(interfaces[0], limits, options, 'usbloader');
   options.free();
   limits.free();
-  log('session open, relaying to', BASE);
+  log('session open, relaying to', BASE, 'transfer timeout', TRANSFER_TIMEOUT_MS, 'ms');
   await post('/hello', JSON.stringify({ connected: new Date().toISOString() }), 'json');
   try {
     for (;;) {

@@ -20,9 +20,38 @@
 //   journal   show the stage journal [--clear after a battery pull]
 //   watch     read-only monitor: samples core-1 jobs, still passes, effect arena
 //             (and with --set full the graphics heap) to <log-dir>/watch-<date>.jsonl
-//             [--interval ms (500)] [--duration s (60, 0 = until Ctrl-C)] [--set short|full|matte|focus|controls|pr3463]
+//             [--interval ms (500)] [--duration s (60, 0 = until Ctrl-C)] [--set short|full|matte|focus|controls|pr3463|stack]
 //             --set pr3463 reads stock firmware words only and runs without --image
 //   sim-pull  simulated battery pull (sim transport only)
+//
+// SD card bridge (justjake/x70view#4129), optional, --image not needed:
+//   bridge-facts  read-only: upstream card_bridge_live_check reads, same order and
+//                 allowlist (start routine, bridge program, SATA lock, configuration
+//                 pointer, link values, IDENTIFY words without the serial, 5 registers,
+//                 kernel tick over N s). Stops on a SHA, no card, timer or tick mismatch
+//                 [--tick-seconds N (60)]
+//   bridge-test   RAM only, refused without --yes-bridge-test. Places the bridge test
+//                 image at 0x01d40000 (proven 'main' RAM, must be empty), then through
+//                 the stub (vtable[3] + Research(0x10), restored in finally): NONE,
+//                 10 x TIMER (4 ms), BRIDGE; stops at the first failure. Then the kernel
+//                 tick over 1 s and, with --stock-state, stock's start routine(1).
+//                 Afterwards: power the camera off and on (the bridge is not stock).
+//                 [--bridge-image <image.bin> (package.json beside it; default
+//                 usbloader/bridge-ram-test/image.bin)] [--stock-state]
+//                 [--usb-timeout ms (20000 minimum for this stage)]
+//   bridge-write  RAM only, refused without --yes-bridge-test (x70view#4140's write
+//                 driver). Same placement and pre-checks as bridge-test, then NONE and
+//                 READ (bridge start, MBR, the last sector before the first partition,
+//                 which no file system uses). With --yes-sd-write it then writes a
+//                 pattern there, reads it back, writes the original back, reads it
+//                 back, and READs again; without it nothing is written to the card.
+//                 Afterwards: power the camera off and on.
+//                 [--write-image <image.bin> (default usbloader/bridge-write-test/image.bin)]
+//                 [--stock-state] [--usb-timeout ms (20000 minimum)]
+//   SD card: FM_EXR2.BIN in the root (CRC-32 461ad6d5) or no file: both are results.
+//
+// --usb-timeout <ms> sets the USB transfer timeout of the camera page (default 5000;
+// bridge-test defaults to and requires at least 20000).
 //
 // --transcript <file> (or USBLOADER_TRANSCRIPT) records every camera primitive
 // of the run (op, address, length, data or its SHA-256, reply) to a JSON file,
@@ -43,9 +72,11 @@ import { fileURLToPath } from 'node:url';
 import { loadImage, type ModImage } from './image.ts';
 import { inspect } from './inspect.ts';
 import { journalPath, readJournal, StageLog } from './journal.ts';
-import { RelaySession } from './relay.ts';
+import { DEFAULT_TRANSFER_TIMEOUT_MS, RelaySession } from './relay.ts';
+import { BRIDGE, bridgeFacts, bridgeTest, DEFAULT_BRIDGE_IMAGE, HaltingSession, loadBridgeImage } from './bridge.ts';
+import { bridgeWrite, DEFAULT_WRITE_IMAGE, loadWriteImage } from './bridge-write.ts';
 import { Memory, type CameraSession } from './session.ts';
-import { imageCallModel, SimCamera } from './sim.ts';
+import { bridgeRamTestModel, bridgeWriteModel, cardWithMbr, imageCallModel, SimCamera } from './sim.ts';
 import { EVENTS, hooks, init, PHASES, ping, probe, unhook, upload, verify, type Context, type InitEvent } from './stages.ts';
 import { runLoad } from './load.ts';
 import { TranscriptRecorder } from './transcript.ts';
@@ -85,6 +116,13 @@ const { values, positionals } = parseArgs({
     duration: { type: 'string', default: '60' },
     set: { type: 'string', default: 'short' },
     transcript: { type: 'string', default: process.env.USBLOADER_TRANSCRIPT },
+    'bridge-image': { type: 'string', default: DEFAULT_BRIDGE_IMAGE },
+    'tick-seconds': { type: 'string', default: '60' },
+    'yes-bridge-test': { type: 'boolean', default: false },
+    'write-image': { type: 'string', default: DEFAULT_WRITE_IMAGE },
+    'yes-sd-write': { type: 'boolean', default: false },
+    'stock-state': { type: 'boolean', default: false },
+    'usb-timeout': { type: 'string' },
   },
 });
 
@@ -131,11 +169,11 @@ function list<T extends string>(text: string, allowed: readonly T[], what: strin
 let recorder: TranscriptRecorder | undefined;
 
 /** The camera transport, wrapped by the transcript recorder when one is asked for. */
-async function openTransport(image: ModImage): Promise<{ session: CameraSession; done: (failed: boolean) => Promise<void> }> {
+async function openTransport(image: ModImage | null, imageSha256 = image?.imageSha256 ?? ''): Promise<{ session: CameraSession; done: (failed: boolean) => Promise<void> }> {
   const opened = await openRawTransport(image);
   const path = values.transcript;
   if (!path) return opened;
-  recorder = new TranscriptRecorder(opened.session, { transport: String(values.transport), imageSha256: image.imageSha256, maxRead: XT1.maxRead, maxWrite: XT1.maxWrite });
+  recorder = new TranscriptRecorder(opened.session, { transport: String(values.transport), imageSha256, maxRead: XT1.maxRead, maxWrite: XT1.maxWrite });
   recorder.stage = stage;
   const rec = recorder;
   return {
@@ -151,8 +189,18 @@ async function openTransport(image: ModImage): Promise<{ session: CameraSession;
   };
 }
 
-async function openRawTransport(image: ModImage): Promise<{ session: CameraSession; done: (failed: boolean) => Promise<void> }> {
-  if (values.transport === 'sim') {
+async function openRawTransport(image: ModImage | null): Promise<{ session: CameraSession; done: (failed: boolean) => Promise<void> }> {
+  if (values.transport === 'sim' && !image) {
+    // Bridge stages: stock units if given, and a plausible bridge test result.
+    const units = values['stock-units'] ? loadStockUnits(values['stock-units']) : [];
+    const sim = new SimCamera(units, stage === 'bridge-write'
+      ? bridgeWriteModel({ entry: BRIDGE.base + 32, card: cardWithMbr(8192, 0x01dacc00) })
+      : bridgeRamTestModel({ entry: BRIDGE.base + 32 }));
+    const dir = values['sim-state'] as string;
+    if (sim.load(dir)) say(`simulated camera: state from ${dir}`);
+    return { session: sim, done: async () => sim.save(dir) };
+  }
+  if (values.transport === 'sim' && image) {
     const units = values['stock-units'] ? loadStockUnits(values['stock-units']) : [];
     const s = image.symbols;
     const spill = [
@@ -168,7 +216,7 @@ async function openRawTransport(image: ModImage): Promise<{ session: CameraSessi
     return { session: sim, done: async () => sim.save(dir) };
   }
   if (values.transport === 'camera') {
-    const relay = new RelaySession(Number(values.port));
+    const relay = new RelaySession(Number(values.port), { transferTimeoutMs: usbTimeoutMs() });
     await relay.listen();
     say('Camera transport. In the FujiMod dev page console (F5 first), with no other tool session open, paste:');
     say(`  ${relay.snippet()}`);
@@ -179,9 +227,58 @@ async function openRawTransport(image: ModImage): Promise<{ session: CameraSessi
   throw new Error('camera stages need --transport sim or --transport camera');
 }
 
+const BRIDGE_TEST_MIN_TIMEOUT_MS = 20_000;
+
+function usbTimeoutMs(): number {
+  const bridge = stage === 'bridge-test' || stage === 'bridge-write';
+  const ms = values['usb-timeout'] !== undefined ? Number(values['usb-timeout']) : bridge ? BRIDGE_TEST_MIN_TIMEOUT_MS : DEFAULT_TRANSFER_TIMEOUT_MS;
+  if (!(ms > 0)) throw new Error('--usb-timeout is a positive number of milliseconds');
+  if (bridge && ms < BRIDGE_TEST_MIN_TIMEOUT_MS) throw new Error(`${stage} needs --usb-timeout >= ${BRIDGE_TEST_MIN_TIMEOUT_MS} (a bridge call may run 8 s and more)`);
+  return ms;
+}
+
+/** bridge-facts / bridge-test: their own context, --image optional. */
+async function runBridgeStage(): Promise<number> {
+  if ((stage === 'bridge-test' || stage === 'bridge-write') && !values['yes-bridge-test'])
+    throw new Error(`${stage} restarts the SD card bridge from RAM: refused without --yes-bridge-test`);
+  usbTimeoutMs();
+  const tickSeconds = Number(values['tick-seconds']);
+  if (!(tickSeconds > 0)) throw new Error('--tick-seconds is a positive number');
+  const bridgeImage = stage === 'bridge-test' ? loadBridgeImage(resolve(values['bridge-image'] as string))
+    : stage === 'bridge-write' ? loadWriteImage(resolve(values['write-image'] as string)) : null;
+  const modImage = values.image ? loadImage(values.image) : undefined;
+  const logDir = values['log-dir'] ?? (values.transport === 'sim' ? join(values['sim-state'] as string, 'logs') : DEFAULT_LOGS);
+  const log = new StageLog(stage);
+  const common = { bridgeImage: bridgeImage?.path, bridgeImageSha256: bridgeImage?.sha256, transport: values.transport ?? 'offline' };
+  const { session, done } = await openTransport(null, bridgeImage?.sha256 ?? 'bridge-facts');
+  const memory = new Memory(new HaltingSession(session));
+  let failed = false;
+  try {
+    const ctx = { memory, log, logDir, progress: say, modImage };
+    log.result = stage === 'bridge-facts'
+      ? await bridgeFacts(ctx, { tickSeconds })
+      : stage === 'bridge-write'
+      ? await bridgeWrite(ctx, { yes: values['yes-bridge-test'] as boolean, write: values['yes-sd-write'] as boolean, image: bridgeImage as NonNullable<typeof bridgeImage>, stockState: values['stock-state'] as boolean })
+      : await bridgeTest(ctx, { yes: values['yes-bridge-test'] as boolean, image: bridgeImage as NonNullable<typeof bridgeImage>, stockState: values['stock-state'] as boolean });
+    log.ok = true;
+  } catch (error) {
+    failed = true;
+    log.error = error instanceof Error ? error.message : String(error);
+    const extra = (error as { result?: Record<string, unknown> }).result;
+    if (extra) log.result = extra;
+  } finally {
+    log.result.io = { packetsRead: memory.packetsRead, packetsWritten: memory.packetsWritten, bytesRead: memory.bytesRead, bytesWritten: memory.bytesWritten };
+    const path = log.write(logDir, common);
+    await done(failed);
+    console.log(JSON.stringify({ stage, ok: log.ok, error: log.error, ...log.result }, null, 1));
+    say(`${log.ok ? 'OK' : 'FAILED'}: log ${path}`);
+  }
+  return failed ? 1 : 0;
+}
+
 async function main(): Promise<number> {
   if (!stage || stage === 'help') {
-    say('usage: node usbloader/cli.ts <inspect|probe|upload|ping|init|hooks|unhook|verify|load|watch|journal|sim-pull> --image <dir> [--transport sim|camera]');
+    say('usage: node usbloader/cli.ts <inspect|probe|upload|ping|init|hooks|unhook|verify|load|watch|journal|sim-pull|bridge-facts|bridge-test|bridge-write> --image <dir> [--transport sim|camera]');
     return stage ? 0 : 2;
   }
   if (stage === 'sim-pull') {
@@ -190,6 +287,7 @@ async function main(): Promise<number> {
     say(`simulated battery pull: ${dir} cleared (DRAM back to stock)`);
     return 0;
   }
+  if (stage === 'bridge-facts' || stage === 'bridge-test' || stage === 'bridge-write') return runBridgeStage();
   // The pr3463 watch set reads stock firmware words only: it needs no image.
   const firmwareOnly = stage === 'watch' && values.set === 'pr3463' && !values.image;
   if (!values.image && !firmwareOnly) throw new Error('--image <x70view image dir> is required (or USBLOADER_IMAGE)');

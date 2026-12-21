@@ -11,6 +11,8 @@ import { OP_SIZE, PARAM_HEADER, PARAM_MAGIC, STUB_CODE } from './stub.ts';
 import type { StockBlock } from './stock.ts';
 import { XT1 } from './xt1.ts';
 import { hex } from './util.ts';
+import { BRIDGE, REQUEST_WORDS, RESULT_WORDS, type ResultWord } from './bridge.ts';
+import { WRITE, WRITE_REQUEST_WORDS, WRITE_RESULT_WORDS, type WriteRequestWord, type WriteResultWord } from './bridge-write.ts';
 
 const PAGE = 0x1000;
 
@@ -256,6 +258,163 @@ export function imageCallModel(init: { earlyCall: number; runBootRange: number }
       for (const s of spill) sim.poke(s.start, new Uint8Array(s.end - s.start));
       return 0;
     }
+    return 0;
+  };
+}
+
+export interface BridgeModelOptions {
+  /** Address of ram_test_entry once placed. */
+  entry: number;
+  /** Result words to override, per call (1-based) and request mode. */
+  result?: (mode: number, call: number) => Partial<Record<ResultWord, number>>;
+  /** The SD card has no FM_EXR2.BIN in its root. */
+  noFile?: boolean;
+  /** What stock's start routine(1) returns. */
+  startRoutineStatus?: number;
+}
+
+/**
+ * Call model for the bridge RAM test image (bridge.ts). It does not run the
+ * image: a CALL of its entry reads the request the host wrote and writes a
+ * plausible result block, as ram_test.c would on a healthy camera.
+ */
+export function bridgeRamTestModel(o: BridgeModelOptions): CallHandler {
+  return (sim, fn, r0) => {
+    if (fn === o.entry) {
+      const request = r0;
+      const result = request + 4 * REQUEST_WORDS.length;
+      const abi = sim.peek32(request);
+      const mode = sim.peek32(request + 4);
+      const calls = sim.peek32(result) + 1;
+      let w: Partial<Record<ResultWord, number>> = { status: 0 };
+      if (abi !== 1 || mode > 2) w = { status: -100 };
+      else if (mode === 1)
+        w = { status: 0, stock_reload: 30000, stock_control: 0x23, running_count: 12000, written_count: 12007, loop_reads: 3057, stock_counts: 4500, stopped_count: 29990, boot_first: 3, boot_counts: 281, delay_counts: 762, restored_count: 5 };
+      else if (mode === 2) {
+        const sectors = sim.peek32(BRIDGE.identify + 120);
+        w = o.noFile
+          ? { status: 0, started_ms: 812, ended_ms: 845, sectors, loaded: BRIDGE.loadedNoFile, loaded_crc32: 0, sector_reads: 9 }
+          : { status: 0, started_ms: 812, ended_ms: 1990, sectors, loaded: BRIDGE.file.bytes, loaded_crc32: BRIDGE.file.crc32, sector_reads: 401 };
+      }
+      Object.assign(w, { calls }, o.result?.(mode, calls));
+      RESULT_WORDS.forEach((name, i) => {
+        const v = w[name];
+        if (v !== undefined) sim.poke32(result + 4 * i, v >>> 0);
+      });
+      return 0;
+    }
+    if (fn === BRIDGE.startRoutine.address) return o.startRoutineStatus ?? 0;
+    return 0;
+  };
+}
+
+export interface WriteModelOptions {
+  /** Address of ram_test_entry once placed. */
+  entry: number;
+  /** The simulated SD card: sector number -> 512 bytes (missing sectors read as zero). */
+  card: Map<number, Uint8Array>;
+  /** WRITE stops with this status after writing the pattern (write_test.c's codes). */
+  failAfterPattern?: number;
+}
+
+/** A card with an MBR whose first partition (FAT32 LBA, 0x0c) starts at firstStart. */
+export function cardWithMbr(firstStart: number, size: number): Map<number, Uint8Array> {
+  const mbr = new Uint8Array(512);
+  const v = new DataView(mbr.buffer);
+  mbr[446 + 4] = 0x0c;
+  v.setUint32(446 + 8, firstStart, true);
+  v.setUint32(446 + 12, size - firstStart, true);
+  mbr[510] = 0x55;
+  mbr[511] = 0xaa;
+  return new Map([[0, mbr]]);
+}
+
+function crc32(data: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const b of data) {
+    crc ^= b;
+    for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+  }
+  return ~crc >>> 0;
+}
+
+/**
+ * Call model for the SD card write test (bridge-write.ts): write_test.c's
+ * logic over a simulated card, with its buffer layout in simulated DRAM.
+ */
+export function bridgeWriteModel(o: WriteModelOptions): CallHandler {
+  return (sim, fn, r0) => {
+    if (fn !== o.entry) return fn === BRIDGE.startRoutine.address ? 0 : 0;
+    const R = (name: WriteRequestWord) => sim.peek32(r0 + 4 * WRITE_REQUEST_WORDS.indexOf(name));
+    const result = r0 + 4 * WRITE_REQUEST_WORDS.length;
+    const out: Partial<Record<WriteResultWord, number>> = {};
+    const set = (name: WriteResultWord, v: number) => {
+      out[name] = v;
+      sim.poke32(result + 4 * WRITE_RESULT_WORDS.indexOf(name), v >>> 0);
+    };
+    for (const name of WRITE_RESULT_WORDS) if (name !== 'calls') set(name, 0);
+    const buffer = R('buffer');
+    const sectors = sim.peek32(BRIDGE.identify + 120);
+    const readTo = (lba: number, off: number) => sim.poke(buffer + off, o.card.get(lba)?.slice() ?? new Uint8Array(512));
+    const writeFrom = (lba: number, off: number) => o.card.set(lba, sim.peek(buffer + off, 512).slice());
+    const status = (() => {
+      if (R('abi') !== WRITE.abi) return -100;
+      const mode = R('mode');
+      if (mode === 0) return 0;
+      if (mode > 3) return -100;
+      set('step', 1);
+      set('sectors', sectors);
+      const checked = (target: number, crc: number) => (R('key') === WRITE.key && target === R('expect_target') && crc === R('expect_crc32') ? 0 : -112);
+      const restore = (target: number) => {
+        set('step', 6);
+        writeFrom(target, 512);
+        set('step', 7);
+        readTo(target, 1536);
+        set('restored_crc32', crc32(sim.peek(buffer + 1536, 512)));
+        return 0;
+      };
+      if (mode === 3) {
+        set('target', R('expect_target'));
+        const crc = crc32(sim.peek(buffer + 512, 512));
+        set('original_crc32', crc);
+        return checked(R('expect_target'), crc) || restore(R('expect_target'));
+      }
+      set('step', 2);
+      readTo(0, 0);
+      const mbr = sim.peek(buffer, 512);
+      const dv = new DataView(mbr.buffer, mbr.byteOffset);
+      set('mbr_signature', dv.getUint16(510, true));
+      if (dv.getUint16(510, true) !== 0xaa55) return -110;
+      const first = dv.getUint32(446 + 8, true);
+      set('first_type', mbr[446 + 4]);
+      set('first_start', first);
+      if (mbr[446 + 4] === 0xee || first < 2) return -111;
+      const target = first - 1;
+      set('target', target);
+      set('step', 3);
+      readTo(target, 512);
+      const crc = crc32(sim.peek(buffer + 512, 512));
+      set('original_crc32', crc);
+      if (mode === 1) return 0;
+      const bad = checked(target, crc);
+      if (bad) return bad;
+      const pattern = new Uint8Array(512).map((_, i) => (i * 7 + 0x5a) & 0xff);
+      sim.poke(buffer + 1024, pattern);
+      set('pattern_crc32', crc32(pattern));
+      set('step', 4);
+      writeFrom(target, 1024);
+      set('write_ms', 3);
+      if (o.failAfterPattern !== undefined) return o.failAfterPattern;
+      set('step', 5);
+      readTo(target, 1536);
+      set('readback_crc32', crc32(sim.peek(buffer + 1536, 512)));
+      restore(target);
+      set('restore_ms', 3);
+      set('step', 8);
+      return 0;
+    })();
+    set('status', status);
+    sim.poke32(result, sim.peek32(result) + 1);
     return 0;
   };
 }

@@ -16,7 +16,7 @@ import { decodeFocus, focusLine, focusPlan, FOCUS_FIRMWARE, type FocusDecoded, t
 import { decodePr3463, pr3463ConfigFollowups, pr3463Followups, pr3463Line, pr3463Plan, type Pr3463Decoded, type Pr3463Plan } from './watch-pr3463.ts';
 import { decodeMatte, groupDescriptor, MATTE_FIRMWARE, MATTE_GROUP, mattePlan, matteLine, type MatteDecoded, type MattePlan } from './watch-matte.ts';
 
-export const WATCH_SETS = ['short', 'full', 'matte', 'focus', 'controls', 'pr3463'] as const;
+export const WATCH_SETS = ['short', 'full', 'matte', 'focus', 'controls', 'pr3463', 'stack'] as const;
 export type WatchSet = (typeof WATCH_SETS)[number];
 
 /** Firmware addresses (xt1-552), the only constants the stage falls back to. */
@@ -162,6 +162,27 @@ export function watchPlan(image: Pick<ModImage, 'symbols'> & Partial<Pick<ModIma
       missing: controls.missing,
       controls,
     };
+  }
+  if (set === 'stack') {
+    // focus-stacking's USB status (focus_stacking.c), read only.
+    const tick = SPECS.find((s) => s.name === 'tick') as RangeSpec;
+    const out: WatchRange[] = [];
+    const miss: string[] = [];
+    for (const [sym, size] of [
+      ['focus_stacking_status', 0xc0], ['FocusStacking_scaleCounts', 0x20],
+      ['FM_focusStacking_enabled', 4], ['FocusStacking_auto', 4], ['FocusStacking_autoRuns', 4],
+      ['FocusStacking_unanswered', 4], ['FocusStacking_unopened', 4],
+      ['FM_focusBkt_stop', 4], ['FM_focusBkt_seen', 4], ['FM_focusBkt_held', 4], ['FM_focusBkt_after', 4],
+      ['FM_PlaybackEdit_seenCount', 4], ['FM_PlaybackEdit_seen', 0x180],
+    ] as const) {
+      const a = image.symbols.get(sym);
+      if (a === undefined) miss.push(sym);
+      else out.push({ name: sym, address: a, size, source: 'elf' });
+    }
+    // Stock picture record +0x1c8: RESIZE output width, height, stride (xt1-552 overlay49, read only).
+    out.push({ name: 'picture-record-1c8', address: 0x018ec288, size: 8, source: 'firmware' });
+    out.push({ name: 'tick', address: tick.firmware as number, size: tick.size, source: 'firmware' });
+    return { set, ranges: out, fields: new Map(), heap: false, missing: miss };
   }
   if (set === 'focus') {
     const focus = focusPlan(image);

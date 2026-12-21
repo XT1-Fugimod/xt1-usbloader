@@ -100,6 +100,7 @@ export const RAM_CANDIDATES: readonly { name: string; address: number; size: num
   { name: 'cand-ovl-gap0', address: 0x01a8a000, size: 0x16000 },      // overlay arena padding, expect 0x00
   { name: 'cand-ovl-gap2', address: 0x01abe000, size: 0x2000 },
   { name: 'cand-ovl-tail', address: 0x01d3e000, size: 0x2000 },
+  { name: 'cand-0600000', address: 0x00600000, size: 0x120000 },    // emulator: untouched power-on..REC (#4149)
 ];
 
 export interface ProbeOptions {
@@ -125,7 +126,7 @@ export interface RangeReport {
   previous?: string;
 }
 
-function verdictOf(bytes: Uint8Array, image: Uint8Array | null): string {
+export function verdictOf(bytes: Uint8Array, image: Uint8Array | null): string {
   if (image && equalBytes(bytes, image)) return 'holds the image';
   if (bytes.length >= 4 && u32(bytes, 0) === STUB_CODE[0]) return 'holds a usbloader stub from an earlier run';
   if (bytes.length >= 4 && u32(bytes, 0) === PARAM_MAGIC) return 'holds a usbloader parameter block from an earlier run';

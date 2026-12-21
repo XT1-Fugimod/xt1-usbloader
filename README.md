@@ -12,8 +12,10 @@ Building the image natively on Windows (no WSL): https://github.com/XT1-Fugimod/
 | Path | What |
 |---|---|
 | `nand-dump/dump-nand-full.js` | Full 128 MiB NAND backup, read only. Plain JavaScript on purpose: it is a script you paste into the console of the fujimod dev page. Its messages are in French. |
-| `usbloader/cli.ts` | The loader (TypeScript, run directly by Node). Stages: `inspect`, `probe`, `upload`, `ping`, `init`, `hooks`, `unhook`, `verify`, `load`, `watch`, `journal`. |
+| `usbloader/cli.ts` | The loader (TypeScript, run directly by Node). Stages: `inspect`, `probe`, `upload`, `ping`, `init`, `hooks`, `unhook`, `verify`, `load`, `watch`, `journal`, and for the SD card bridge `bridge-facts`, `bridge-test`, `bridge-write`. |
 | `usbloader/browser-relay.ts`, `relay.ts` | The camera transport: the dev page relays single packets between WebUSB and the CLI over loopback HTTP. All loader logic stays in the CLI. |
+| `usbloader/bridge.ts`, `bridge-write.ts` | SD card bridge stages (x70view #4129/#4140): `bridge-facts` reads only; `bridge-test` (RAM only, `--yes-bridge-test`) restarts the bridge from RAM; `bridge-write` (also `--yes-sd-write`) writes one SD sector outside every partition, reads it back and restores it. Power the camera off and on afterwards. |
+| `usbloader/bridge-ram-test/`, `bridge-write-test/` | The two RAM test images (built from unchanged x70view sources; `bridge-write-test/build.ts` rebuilds it reproducibly with GCC 4.6.4, set `XT1_TOOLCHAIN`). |
 | `usbloader/nand-compare.ts` | Offline comparison of two NAND reads (step 0). |
 | `usbloader/load-all.sh`, `watch.sh` (+ `.cmd` for Windows) | Launchers for `load` and `watch`. |
 | `usbloader/test/` | Offline tests on synthetic data and a simulated camera. |
@@ -39,6 +41,9 @@ Building the image natively on Windows (no WSL): https://github.com/XT1-Fugimod/
 - 2026-12-13/14: the `pr3463` read-only checks (step 1), stock and with the mods: same values.
 - 2026-12-14: the image rebuilt on upstream `main`, the base of #3697–#3700: recipes, monochrome, Classic Chrome, date stamp, borders and matte, no freeze.
 - 2026-12-15: a 26-mod image (the 17 above plus hide-films, monochromatic-color, card-films, raw-view, color-space, grain-texture, smooth-skin, disposable, language-font-guard) loaded and ran with no freeze, all nine working in use; grain size confirmed in the EXIF. A 35-mod image whose spill ran to `0x3ffeff62` lost USB during the upload: the spill now ends at `0x3ffcf000` (#3697).
+- 2026-12-19: `probe --candidates`, read in full before and after a use cycle (cold boot, S1, JPEG, RAW+JPEG, burst, playback zoom, MENU, Q, 30 s movie, RAW conversion, panorama, Wi-Fi): `0x004d0000+0x30000`, `0x0193b000+0x5000` and `0x022fe000..0x023dd000` unchanged (all `0xFF`). A 33-mod image then ran with code in `0x022fe000..`. `bridge-facts` matched upstream's reference values and `bridge-test` started the SD card bridge from RAM.
+- 2026-12-20: `bridge-write`: one SD sector (the last before the first partition) written through x70view #4140's driver, read back identical, restored, read back identical. No flash or NAND write.
+- 2026-12-21: `0x00600000..0x00720000` (1.1 MiB) unchanged (all `0xFF`) across the same use cycle; `0x01d40000` without mods also all `0xFF` before and after.
 
 ## 2. Prerequisites
 
@@ -226,7 +231,7 @@ The image regions must read `untouched (all 0xFF)` or `untouched (all 0x00)`. St
 
 The tool refuses to call the NAND read routine. Reads are 248 bytes or less (hardware limit). The bulk memory path is not used: it does not work on this body.
 
-After the load, `watch` with `IMG` set (`--set short`, `full`, `matte`, `focus` or `controls`) monitors the mods read-only.
+After the load, `watch` with `IMG` set (`--set short`, `full`, `matte`, `focus`, `controls` or `stack` for focus stacking) monitors the mods read-only.
 
 ## 7. Freeze, or anything odd
 
@@ -240,11 +245,11 @@ Known, stock behaviour, not caused by the mods:
 
 - **RAM only, so not persistent.** Reload after every battery pull (about 5 minutes). After OFF/ON, the RAM holds a partial state: pull the battery.
 - Validated on **one** X-T1 body, firmware 5.52. The loader refuses images built for another firmware.
-- **Not tested with the mods:** HDMI, movie recording, sleep and wake. Focus stacking is not ported.
+- **Not tested with the mods:** HDMI, movie recording, sleep and wake. Focus stacking: the manual path (FOCUS BKT, then RESIZE) produced aligned full-size stacks on our camera on 2026-12-20; the automatic chain after the bracket does not run yet.
 - **Fn FILM SIMULATION** stepping through all 21 films (#3698): validated on our camera with the rebased build. A JPEG taken on the first added film records FilmMode `0xf100`.
 - **Transport speed.** Transfers are single packets (≤ 248 bytes read, ≤ 256 written), through a browser page. `upload` alone is about 7,000 writes.
 - **Emulator coverage.** The fujimod emulator has no USB path. Our warm-load rehearsal used a private emulator harness that is not included here. The offline tests (`npm test`) use a simulated camera.
-- **Tests.** `npm test` runs 42 tests: 3 are skipped unless you set `USBLOADER_IMAGE` and `USBLOADER_STOCK_UNITS`, or have `clang` and `llvm-objcopy` (or `LLVM_BIN`) for the stub-encoding check. `npm run typecheck` runs `tsc` (install with `npm install` first).
+- **Tests.** `npm test` runs 68 tests: 3 are skipped unless you set `USBLOADER_IMAGE` and `USBLOADER_STOCK_UNITS`, or have `clang` and `llvm-objcopy` (or `LLVM_BIN`) for the stub-encoding check. `npm run typecheck` runs `tsc` (install with `npm install` first).
 
 ## License
 
