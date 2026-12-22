@@ -14,9 +14,12 @@ import { hex, u32 } from './util.ts';
 import { controlsLine, controlsPlan, decodeControls, type ControlsDecoded, type ControlsPlan } from './watch-controls.ts';
 import { decodeFocus, focusLine, focusPlan, FOCUS_FIRMWARE, type FocusDecoded, type FocusPlan } from './watch-focus.ts';
 import { decodePr3463, pr3463ConfigFollowups, pr3463Followups, pr3463Line, pr3463Plan, type Pr3463Decoded, type Pr3463Plan } from './watch-pr3463.ts';
+import { decodePr3463b, pr3463bConfigFollowups, pr3463bLine, pr3463bPlan, pr3463bTaskFollowups, type Pr3463bDecoded, type Pr3463bPlan } from './watch-pr3463b.ts';
+import { decodeRaf3607, raf3607Followups, raf3607Line, raf3607Plan } from './watch-raf3607.ts';
+import { decodeShutter, shutterLine, shutterPlan, type ShutterDecoded } from './watch-shutter.ts';
 import { decodeMatte, groupDescriptor, MATTE_FIRMWARE, MATTE_GROUP, mattePlan, matteLine, type MatteDecoded, type MattePlan } from './watch-matte.ts';
 
-export const WATCH_SETS = ['short', 'full', 'matte', 'focus', 'controls', 'pr3463', 'stack'] as const;
+export const WATCH_SETS = ['short', 'full', 'matte', 'focus', 'controls', 'pr3463', 'pr3463b', 'shutter', 'raf3607', 'stack'] as const;
 export type WatchSet = (typeof WATCH_SETS)[number];
 
 /** Firmware addresses (xt1-552), the only constants the stage falls back to. */
@@ -129,6 +132,12 @@ export interface WatchPlan {
   controls?: ControlsPlan;
   /** Set 'pr3463': stock firmware words only (watch-pr3463.ts). */
   pr3463?: Pr3463Plan;
+  /** Set 'pr3463b': stock firmware words only (watch-pr3463b.ts). */
+  pr3463b?: Pr3463bPlan;
+  /** Set 'shutter': GPIO inputs, lens and readiness words (watch-shutter.ts). */
+  shutter?: true;
+  /** Set 'raf3607': #3607's last RAF preview request (watch-raf3607.ts). */
+  raf3607?: true;
 }
 
 /** Ranges may grow to cover their fields' symbols, up to this span. */
@@ -149,6 +158,19 @@ export function watchPlan(image: Pick<ModImage, 'symbols'> & Partial<Pick<ModIma
       heap: false,
       missing: pr3463.missing,
       pr3463,
+    };
+  }
+  if (set === 'pr3463b' || set === 'shutter' || set === 'raf3607') {
+    // Firmware words only, read only; nothing comes from mods.elf.
+    const own = set === 'pr3463b' ? pr3463bPlan() : set === 'shutter' ? shutterPlan() : raf3607Plan();
+    const tick = SPECS.find((s) => s.name === 'tick') as RangeSpec;
+    return {
+      set,
+      ranges: [...own.ranges, { name: 'tick', address: tick.firmware as number, size: tick.size, source: 'firmware' }],
+      fields: own.fields,
+      heap: false,
+      missing: own.missing,
+      ...(set === 'pr3463b' ? { pr3463b: own as Pr3463bPlan } : set === 'shutter' ? { shutter: true as const } : { raf3607: true as const }),
     };
   }
   if (set === 'controls') {
@@ -315,6 +337,9 @@ export interface Decoded {
   focus?: FocusDecoded;
   controls?: ControlsDecoded;
   pr3463?: Pr3463Decoded;
+  pr3463b?: Pr3463bDecoded;
+  shutter?: ShutterDecoded;
+  raf3607?: ReturnType<typeof decodeRaf3607>;
 }
 
 const ARENA = ['returned', 'acquired', 'failed', 'releases', 'refusals', 'refused_owner', 'refused_by', 'quarantines'] as const;
@@ -322,7 +347,7 @@ const STATES = ['x70_grain_field_core1', 'x70_grain_core1', 'FM_CoreRows_core1',
 
 export function decodeSample(plan: WatchPlan, sample: Sample, previousTick: number | null): Decoded {
   const r = sample.ranges;
-  if (plan.matte || plan.focus || plan.controls || plan.pr3463) {
+  if (plan.matte || plan.focus || plan.controls || plan.pr3463 || plan.pr3463b || plan.shutter || plan.raf3607) {
     const tickRange = r.find((x) => x.name === 'tick');
     const tick = tickRange ? u32(tickRange.bytes, 0) : null;
     return {
@@ -343,6 +368,9 @@ export function decodeSample(plan: WatchPlan, sample: Sample, previousTick: numb
       ...(plan.focus ? { focus: decodeFocus(plan.focus, r) } : {}),
       ...(plan.controls ? { controls: decodeControls(plan.controls, r) } : {}),
       ...(plan.pr3463 ? { pr3463: decodePr3463(r) } : {}),
+      ...(plan.pr3463b ? { pr3463b: decodePr3463b(r) } : {}),
+      ...(plan.shutter ? { shutter: decodeShutter(r) } : {}),
+      ...(plan.raf3607 ? { raf3607: decodeRaf3607(r) } : {}),
     };
   }
   const field = (s: string) => wordAt(r, plan.fields.get(s));
@@ -409,6 +437,9 @@ export function summaryLine(sample: Sample, d: Decoded): string {
   if (d.matte) return `#${sample.n} t=${(sample.ms / 1000).toFixed(1)}s ${matteLine(d.matte)}`;
   if (d.focus) return `#${sample.n} t=${(sample.ms / 1000).toFixed(1)}s ${focusLine(d.focus)}`;
   if (d.pr3463) return `#${sample.n} t=${(sample.ms / 1000).toFixed(1)}s ${pr3463Line(d.pr3463)}`;
+  if (d.pr3463b) return `#${sample.n} t=${(sample.ms / 1000).toFixed(1)}s ${pr3463bLine(d.pr3463b)}`;
+  if (d.shutter) return `#${sample.n} t=${(sample.ms / 1000).toFixed(1)}s ${shutterLine(d.shutter)}`;
+  if (d.raf3607) return `#${sample.n} t=${(sample.ms / 1000).toFixed(1)}s ${raf3607Line(d.raf3607)}`;
   if (d.controls) return `#${sample.n} t=${(sample.ms / 1000).toFixed(1)}s ${controlsLine(d.controls)}`;
   const a = d.arena;
   const ptr = d.arena_pointer === null ? '?' : `${d.arena_pointer}${d.arena_in_graphics_heap ? '(gfx)' : ''}`;
@@ -499,6 +530,13 @@ export async function takeSample(ctx: Context, plan: WatchPlan, n: number, start
     for (const f of pr3463Followups(ranges)) ranges.push({ name: f.name, address: f.address, bytes: await ctx.memory.read(f.address, f.size) });
     for (const f of pr3463ConfigFollowups(ranges)) ranges.push({ name: f.name, address: f.address, bytes: await ctx.memory.read(f.address, f.size) });
   }
+  if (plan.pr3463b) {
+    // Each worker's TCB through the live task tables, then its config (pointers kept in DRAM).
+    for (const f of pr3463bTaskFollowups(ranges)) ranges.push({ name: f.name, address: f.address, bytes: await ctx.memory.read(f.address, f.size) });
+    for (const f of pr3463bConfigFollowups(ranges)) ranges.push({ name: f.name, address: f.address, bytes: await ctx.memory.read(f.address, f.size) });
+  }
+  if (plan.raf3607)
+    for (const f of raf3607Followups(ranges)) ranges.push({ name: f.name, address: f.address, bytes: await ctx.memory.read(f.address, f.size) });
   const sample: Sample = { n, at: at.toISOString(), ms: at.getTime() - startedAt, ranges };
   if (plan.heap) sample.heap = await walkHeap(ctx);
   return sample;

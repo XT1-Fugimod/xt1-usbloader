@@ -138,6 +138,22 @@ sem 0xb3:own1 avail=2/2 cfg=0,2,2,1 q-empty tbl-ok 0xb4:own1 avail=3/3 cfg=0,3,3
 
 The full samples go to `xt1-private/logs/watch-<date>.jsonl`.
 
+Three more read-only sets, also stock firmware words only (no image needed, nothing written except the debug byte, which is restored; every packet 248 bytes or less, MMIO read 4 bytes at a time). None has run on a camera yet:
+
+- `--set pr3463b`: the #3463 preconditions not covered above: the 17-word service callback table `0x175cbbc` (word 3 is `vtable[3]`), the output fields `0x175e214`/`0x175e218`, the bootstrap scratch `0x1edd880` (32 bytes), kernel roots, heap lock, channel ids, debug callbacks, heap break, the preview observer, the five worker TCBs and task configs (followed through the live task tables, pointers kept in DRAM), and a SHA-256 of `worker_apis` `0x8876d8` (0x5ec bytes). The other code regions are not read (no span pinned down).
+
+  ```sh
+  node usbloader/cli.ts watch --set pr3463b --transport camera --interval 1000 --duration 10
+  ```
+
+- `--set shutter`: GPIO port 0 and port 3 input words (`0xfff89014`, `0xfff890d4`), the lens mirror `0x400a00c0` and release readiness `0xb6df4c`/`0xb6df50`. Each line shows `IDLE`/`HALF`/`FULL` and S1, S2, AE-L, Fn1, PLAY, VIEW as `DOWN`/`up` (active low), so presses show up live.
+
+  ```sh
+  node usbloader/cli.ts watch --set shutter --transport camera --interval 100 --duration 60
+  ```
+
+- `--set raf3607`: after a shot, #3607's last RAF preview request: the pointer at `0x189799c + 0x28`, then 200 bytes at it (attempts, index, history above the index, width; 1920 = the RAF preview).
+
 **Side effect:** opening the diagnostic USB class stops the orientation sensor until a full power-off. See section 7.
 
 ## 5. Step 2: build the 17-mod image
@@ -231,7 +247,7 @@ The image regions must read `untouched (all 0xFF)` or `untouched (all 0x00)`. St
 
 The tool refuses to call the NAND read routine. Reads are 248 bytes or less (hardware limit). The bulk memory path is not used: it does not work on this body.
 
-After the load, `watch` with `IMG` set (`--set short`, `full`, `matte`, `focus`, `controls` or `stack` for focus stacking) monitors the mods read-only.
+After the load, `watch` with `IMG` set (`--set short`, `full`, `matte`, `focus`, `controls`, `stack` for focus stacking, or `raf3607` after a RAW+JPEG shot) monitors the mods read-only.
 
 ## 7. Freeze, or anything odd
 

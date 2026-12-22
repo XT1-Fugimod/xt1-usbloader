@@ -20,8 +20,8 @@
 //   journal   show the stage journal [--clear after a battery pull]
 //   watch     read-only monitor: samples core-1 jobs, still passes, effect arena
 //             (and with --set full the graphics heap) to <log-dir>/watch-<date>.jsonl
-//             [--interval ms (500)] [--duration s (60, 0 = until Ctrl-C)] [--set short|full|matte|focus|controls|pr3463|stack]
-//             --set pr3463 reads stock firmware words only and runs without --image
+//             [--interval ms (500)] [--duration s (60, 0 = until Ctrl-C)] [--set short|full|matte|focus|controls|pr3463|pr3463b|shutter|raf3607|stack]
+//             --set pr3463, pr3463b, shutter and raf3607 read stock firmware words only and run without --image
 //   sim-pull  simulated battery pull (sim transport only)
 //
 // SD card bridge (justjake/x70view#4129), optional, --image not needed:
@@ -289,7 +289,7 @@ async function main(): Promise<number> {
   }
   if (stage === 'bridge-facts' || stage === 'bridge-test' || stage === 'bridge-write') return runBridgeStage();
   // The pr3463 watch set reads stock firmware words only: it needs no image.
-  const firmwareOnly = stage === 'watch' && values.set === 'pr3463' && !values.image;
+  const firmwareOnly = stage === 'watch' && ['pr3463', 'pr3463b', 'shutter', 'raf3607'].includes(values.set as string) && !values.image;
   if (!values.image && !firmwareOnly) throw new Error('--image <x70view image dir> is required (or USBLOADER_IMAGE)');
   const image = firmwareOnly ? firmwareOnlyImage() : loadImage(values.image as string);
   const logDir = values['log-dir'] ?? (values.transport === 'sim' ? join(values['sim-state'] as string, 'logs') : DEFAULT_LOGS);
