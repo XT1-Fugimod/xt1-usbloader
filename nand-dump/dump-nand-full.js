@@ -219,29 +219,76 @@ const err = (...a) => console.error('%c[nand-dump]', 'color:#f44336;font-weight:
     const researchBody = new Uint8Array(16);
     new DataView(researchBody.buffer).setUint32(0, RESEARCH_TAG, true);
 
-    const totalBatches = Math.ceil((TOTAL_PAGES - resumePage) / PAGES_PER_BATCH);
+    // Une lecture ne doit JAMAIS franchir un bord de bloc de 64 pages : au-delà du bord,
+    // le wrapper renvoie ret=0 avec des pages fausses (porcherie, x70view#3463, confirmé
+    // sur nos dumps du 2026-12-04 et 2026-12-11 : 2 975 pages fausses chacun).
+    const PAGES_PER_BLOCK = 64;
+    const STATUS_ECC = 0x0a;        // refus contrôleur : la page peut quand même être arrivée
+    const MARK = [0xA5, 0x5A, 0xC3, 0x3C, 0x96, 0x69, 0x0F, 0xF0];
+    const MARK_OFFS = [0, PAGE_BYTES / 2, PAGE_BYTES - MARK.length];
+    const batchCount = p => Math.min(PAGES_PER_BATCH, TOTAL_PAGES - p, PAGES_PER_BLOCK - (p % PAGES_PER_BLOCK));
+    let totalBatches = 0;
+    for (let p = resumePage; p < TOTAL_PAGES; p += batchCount(p)) totalBatches++;
     let batchNum = 0;
     let retries = 0;
     const MAX_RETRIES = 3;
+    summary.badPages = [];          // pages perdues (non remplies même après relecture) → 0xFF
+    summary.statusPages = [];       // [page, ret] : ret≠0 mais page remplie, octets GARDÉS
+    summary.statusPagesWithData = 0;
+
+    async function runStub(p, n) {
+      await write32(PARAM_ADDR, p);
+      await write32(PARAM_ADDR + 4, n);
+      await write32(SIG_ADDR, 0);
+      await write32(hookAddr, STUB_ADDR);
+      try {
+        const req = new usb.research.Request(researchCode, researchBody, 64);
+        await session.researchCommand(req);
+      } finally {
+        await write32(hookAddr, origValue);
+      }
+      return { sig: await read32(SIG_ADDR), ret: await read32(SIG_ADDR + 4) };
+    }
+    async function readBack(bytes) {
+      const out = new Uint8Array(bytes);
+      for (let off = 0; off < bytes; off += READ_CHUNK) {
+        const n = Math.min(READ_CHUNK, bytes - off);
+        const d = await session.readSinglePacket(DST + off, n);
+        out.set(new Uint8Array(d.buffer, d.byteOffset, d.byteLength), off);
+      }
+      return out;
+    }
+    const markFilled = buf => MARK_OFFS.every(o => MARK.some((b, i) => buf[o + i] !== b));
+
+    // Lecture d'UNE page, tampon gardé quel que soit le statut s'il a été rempli.
+    // Un marqueur est posé dans le tampon avant l'appel : d'anciens octets ne passent
+    // pas pour des nouveaux. Non remplie → 1 relecture, puis page perdue (0xFF).
+    async function readOnePage(p) {
+      let last = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        for (const o of MARK_OFFS) await session.writeSinglePacket(DST + o, new Uint8Array(MARK));
+        const r = await runStub(p, 1);
+        if (r.sig !== SIG_VALUE) { last = { ...r, why: 'stub non exécuté' }; continue; }
+        const buf = await readBack(PAGE_BYTES);
+        if (!markFilled(buf)) { last = { ...r, why: 'page non remplie' }; continue; }
+        if (r.ret !== 0) {
+          summary.statusPages.push([p, r.ret]);
+          if (buf.some(b => b !== 0xFF)) summary.statusPagesWithData++;
+        }
+        return buf;
+      }
+      const eMsg = `BAD p${p} blk${Math.floor(p / PAGES_PER_BLOCK)} sig=${hex(last.sig)} ret=${hex(last.ret)} (${last.why})`;
+      summary.errors.push(eMsg);
+      summary.badPages.push(p);
+      warn(`  ${eMsg} — page PERDUE, remplie 0xFF`);
+      return new Uint8Array(PAGE_BYTES).fill(0xFF);
+    }
 
     for (let page = resumePage; page < TOTAL_PAGES; ) {
-      const count = Math.min(PAGES_PER_BATCH, TOTAL_PAGES - page);
+      const count = batchCount(page);
       const batchBytes = count * PAGE_BYTES;
 
-      // écrire les paramètres du batch
-      await write32(PARAM_ADDR, page);
-      await write32(PARAM_ADDR + 4, count);
-      await write32(SIG_ADDR, 0);
-
-      // hook → trigger → restore
-      await write32(hookAddr, STUB_ADDR);
-      const request = new usb.research.Request(researchCode, researchBody, 64);
-      const reply = await session.researchCommand(request);
-      await write32(hookAddr, origValue);
-
-      // vérif signature + retour
-      const sig = await read32(SIG_ADDR);
-      const ret = await read32(SIG_ADDR + 4);
+      const { sig, ret } = await runStub(page, count);
 
       if (sig !== SIG_VALUE) {
         retries++;
@@ -255,80 +302,22 @@ const err = (...a) => console.error('%c[nand-dump]', 'color:#f44336;font-weight:
         }
         continue;
       }
-
-      if (ret !== 0 && count > 1) {
-        // erreur NAND (0xA=STATUS, 0x4=TIMEOUT, 0x15=OP) sur un batch multi-pages
-        // → fallback page-par-page pour localiser les pages mortes
-        warn(`batch ${batchNum} p${page} ret=${hex(ret)} — fallback page-par-page...`);
-        for (let p = page; p < page + count; p++) {
-          await write32(PARAM_ADDR, p);
-          await write32(PARAM_ADDR + 4, 1);
-          await write32(SIG_ADDR, 0);
-          await write32(hookAddr, STUB_ADDR);
-          const req1 = new usb.research.Request(researchCode, researchBody, 64);
-          await session.researchCommand(req1);
-          await write32(hookAddr, origValue);
-          const s1 = await read32(SIG_ADDR);
-          const r1 = await read32(SIG_ADDR + 4);
-          const pgBuf = new Uint8Array(PAGE_BYTES);
-          if (s1 === SIG_VALUE && r1 === 0) {
-            for (let off = 0; off < PAGE_BYTES; off += READ_CHUNK) {
-              const n = Math.min(READ_CHUNK, PAGE_BYTES - off);
-              const d = await session.readSinglePacket(DST + off, n);
-              pgBuf.set(new Uint8Array(d.buffer, d.byteOffset, d.byteLength), off);
-            }
-          } else {
-            pgBuf.fill(0xFF);
-            const blk = Math.floor(p / 64);
-            const eMsg = `BAD p${p} blk${blk} ret=${hex(r1)}`;
-            summary.errors.push(eMsg);
-            if (!summary.badPages) summary.badPages = [];
-            summary.badPages.push(p);
-            warn(`  ${eMsg} — rempli 0xFF`);
-          }
-          await writable.write(pgBuf);
-        }
-        pagesWritten += count;
-        page += count;
-        batchNum++;
-        retries = 0;
-        continue;
-      }
-
-      if (ret !== 0) {
-        // count=1 et erreur → page morte isolée, remplir 0xFF
-        const pgBuf = new Uint8Array(PAGE_BYTES);
-        pgBuf.fill(0xFF);
-        const blk = Math.floor(page / 64);
-        const eMsg = `BAD p${page} blk${blk} ret=${hex(ret)}`;
-        summary.errors.push(eMsg);
-        if (!summary.badPages) summary.badPages = [];
-        summary.badPages.push(page);
-        warn(`${eMsg} — rempli 0xFF`);
-        await writable.write(pgBuf);
-        pagesWritten += 1;
-        page += 1;
-        batchNum++;
-        retries = 0;
-        continue;
-      }
       retries = 0;
 
-      // relecture du batch en paquets de 248 o
-      const batch = new Uint8Array(batchBytes);
-      for (let off = 0; off < batchBytes; off += READ_CHUNK) {
-        const n = Math.min(READ_CHUNK, batchBytes - off);
-        const d = await session.readSinglePacket(DST + off, n);
-        batch.set(new Uint8Array(d.buffer, d.byteOffset, d.byteLength), off);
+      if (ret !== 0) {
+        // statut ≠ 0 sur le batch (0xA=STATUS/ECC, 0x4=TIMEOUT, 0x15=OP) → page par page,
+        // en GARDANT les octets des pages remplies (0x0a ne veut pas dire « vide »).
+        if (ret !== STATUS_ECC) warn(`batch ${batchNum} p${page} ret=${hex(ret)} — page par page...`);
+        for (let p = page; p < page + count; p++) await writable.write(await readOnePage(p));
+      } else {
+        // écriture fichier (streaming, pas de buffer 128 MiB en RAM)
+        await writable.write(await readBack(batchBytes));
       }
-
-      // écriture fichier (streaming, pas de buffer 128 MiB en RAM)
-      await writable.write(batch);
       page += count;
       pagesWritten += count;
       batchNum++;
 
-      // progress (toutes les 10 batches ≈ 310 pages ≈ 620 Ko)
+      // progress (toutes les 10 batches)
       if (batchNum % 10 === 0 || page >= TOTAL_PAGES) {
         const elapsed = (performance.now() - startTime) / 1000;
         const rate = pagesWritten / elapsed;
@@ -337,7 +326,7 @@ const err = (...a) => console.error('%c[nand-dump]', 'color:#f44336;font-weight:
         const pct = ((page / TOTAL_PAGES) * 100).toFixed(1);
         const mb = ((page * PAGE_BYTES) / (1024 * 1024)).toFixed(1);
         log(`${pct}%  ${mb}/128 MiB  page ${page}/${TOTAL_PAGES}  ` +
-            `batch ${batchNum}/${totalBatches + Math.ceil(resumePage / PAGES_PER_BATCH)}  ` +
+            `batch ${batchNum}/${totalBatches}  ` +
             `${(elapsed / 60).toFixed(1)} min  ETA ${(eta / 60).toFixed(1)} min`);
       }
     }
@@ -356,13 +345,15 @@ const err = (...a) => console.error('%c[nand-dump]', 'color:#f44336;font-weight:
       summary.magic = MAGIC.every((b, i) => head[i] === b)
         ? 'OK' : Array.from(head).map(b => b.toString(16).padStart(2, '0')).join(' ');
     }
-    summary.ok = finalSize === TOTAL_BYTES && summary.magic === 'OK';
+    summary.ok = finalSize === TOTAL_BYTES && summary.magic === 'OK' && summary.badPages.length === 0;
+    summary.statusPageCount = summary.statusPages.length;
 
     if (summary.ok) {
       log('%c✅ DUMP COMPLET — 128 MiB. Garde-le précieusement.',
           'color:#2E7D32;font-weight:bold;font-size:14px');
     } else {
-      warn(`dump partiel : ${finalSize}/${TOTAL_BYTES} o. Relance → même fichier → reprise auto.`);
+      if (finalSize === TOTAL_BYTES) warn(`dump INCOMPLET : ${summary.badPages.length} page(s) perdue(s), voir badPages.`);
+      else warn(`dump partiel : ${finalSize}/${TOTAL_BYTES} o. Relance → même fichier → reprise auto.`);
     }
     // auto-download du résumé JSON
     const blob = new Blob([JSON.stringify(summary, null, 2)], { type: 'application/json' });
@@ -372,19 +363,26 @@ const err = (...a) => console.error('%c[nand-dump]', 'color:#f44336;font-weight:
     a.click();
     URL.revokeObjectURL(a.href);
     log('résumé JSON téléchargé → nand-dump-summary.json');
+    log(`pages à statut ≠ 0 gardées : ${summary.statusPages.length} (dont ${summary.statusPagesWithData} avec données) ; pages perdues : ${summary.badPages.length}`);
+    log('Rappel : deux dumps identiques ne prouvent pas qu\'ils sont justes. Compare aussi les pages 0-20799 au fichier de mise à jour (FWUP0005.DAT[604:] XOR 0xFF).');
 
   } finally {
-    // restore vtable[3] (idempotent, au cas où erreur avant la boucle)
-    try { if (origValue !== null) await write32(hookAddr, origValue); } catch (_) {}
+    // Chaque étape est journalisée : un nettoyage resté bloqué > 2 min a été vu (x70view#3463).
+    const step = async (name, fn) => {
+      log(`nettoyage : ${name}...`);
+      try { await fn(); log(`nettoyage : ${name} OK`); } catch (e) { warn(`nettoyage : ${name} : ${e?.message ?? e}`); }
+    };
+    // restore vtable[3] (idempotent, au cas où erreur avant/pendant la boucle)
+    if (origValue !== null) await step('vtable[3]', () => write32(hookAddr, origValue));
     // restore debug flag
     if (debugFlagBefore === 0) {
-      try {
+      await step('debug flag', () => {
         const dp = Math.floor(DEBUG_OFFSET / CONFIG_PAGE_BYTES), doff = DEBUG_OFFSET % CONFIG_PAGE_BYTES;
-        await session.writeConfiguration(usb.ConfigurationView.Ram, dp, doff, new Uint8Array([0]));
-      } catch (_) {}
+        return session.writeConfiguration(usb.ConfigurationView.Ram, dp, doff, new Uint8Array([0]));
+      });
     }
-    try { await writable.close(); } catch (_) {} // no-op si déjà fermé
-    try { await session.release(); } catch (_) {}
-    try { await device.close(); } catch (_) {}
+    await step('fichier', () => writable.close()); // erreur attendue si déjà fermé
+    await step('session.release', () => session.release());
+    await step('device.close', () => device.close());
   }
 })();

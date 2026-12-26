@@ -98,11 +98,11 @@ A brick is permanent on the X-T1. Take a full NAND backup and validate it before
 3. Choose the output file (`xt1-nand-128MiB.bin`). The script:
    - sets the debug byte;
    - uploads a small stub to `0x60100000`;
-   - for each batch of up to 31 pages, points `vtable[3]` at the stub, sends Research(0x10), restores `vtable[3]` at once, and reads the pages back from `0x41d40000` in packets of 248 bytes.
+   - for each batch of up to 31 pages, never across a 64-page block edge, points `vtable[3]` at the stub, sends Research(0x10), restores `vtable[3]` at once, and reads the pages back from `0x41d40000` in packets of 248 bytes.
 
    `vtable[3]` and the debug byte are restored again in a `finally`. The script never calls a NAND write or erase routine.
 4. It took about 86 minutes on our camera. If it freezes or stops, pull the battery, reconnect, paste again and choose the **same** file: it resumes from the last complete page.
-5. At the end it reports `DUMP COMPLET` (complete) and downloads `nand-dump-summary.json`. Page 0 must start with `55 AA FF 00 67 45 23 01` (the `magic: "OK"` field). Pages the NAND controller refuses are logged `BAD … ret=0x0000000a` and filled with `0xFF`. We first took them all for erased pages, all at page 20,864 or later; that was wrong, see the warning above.
+5. At the end it reports `DUMP COMPLET` (complete) and downloads `nand-dump-summary.json`. Page 0 must start with `55 AA FF 00 67 45 23 01` (the `magic: "OK"` field). When a read returns a non-zero status (`0x0a` on this camera), the page is read again alone, with a marker in the buffer first, and its bytes are **kept** if the read filled the page: some of these pages hold real data. They are listed in `statusPages`. A page that is still not filled after a second try is lost: it is written as `0xFF`, listed in `badPages`, and the dump is reported incomplete (`ok: false`).
 
 **Validate with a second, independent read.** Run the script again into a **new** file, ideally on another day, then compare:
 
