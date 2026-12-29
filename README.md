@@ -34,7 +34,8 @@ Building the image natively on Windows (no WSL): https://github.com/XT1-Fugimod/
 **Settings (NVRAM).** The camera saves its own settings as usual, including settings you change while the mods are loaded. In an emulator test, loading the mods changed 0 NVRAM bytes; a session of use changed 21 bytes, all inside stock settings ranges, and the stock firmware then booted normally, with and without a card, over two cycles. The added films are never written into the stock 4-bit film field (PROVIA is left there). The `probe` stage saves the 4 KiB NVRAM image (`0x00c27d64`) as a snapshot, so you have a copy before your first load.
 
 **What we validated, on one X-T1 body, firmware 5.52:**
-- 2026-12-04 and 2026-12-11: two full NAND reads, compared page by page (step 0).
+- 2026-12-04 and 2026-12-11: two full NAND reads, compared page by page (step 0). Both later turned out wrong (block-edge and `0x0a` bugs, see step 0).
+- 2026-12-29: three full NAND reads with the fixed `dump-nand-full.js`, in service mode, about 26 minutes each: no lost page, 0 pages different from the update file in pages 0 to 20,799, and the same 41,152 `0x0a` pages in all three. The reads differ only in the settings journals (see step 0).
 - 2026-12-12: read-only probes in service and normal mode. The mod regions `0x1d40000..0x1ec8000` and `0x3ff78000..` stayed untouched (all `0xFF`) through MENU, Q, half-press, JPEG, RAW, playback with zoom and Wi-Fi transfer. The range `0x3ff0c000..0x3ff78000` changes on REC and half-press (firmware DMA), which is why the spill region starts at `0x3ff78000`.
 - 2026-12-12: first warm load on the camera: upload with a byte-identical readback, `ping`, the three inits, then 368/368 hook words. The mods appear in MENU.
 - 2026-12-13: the film sims, recipes (checked in the EXIF maker notes), grain, halation, color chrome, clarity, tone curve, tone steps, extended noise reduction, light leaks, film borders, date stamp, pixel mapping, framing guideline, focus bracketing, matte, RAW conversion, and controls (AE-L and Fn1 assignments) worked on real JPEGs, with no freeze.
@@ -85,11 +86,7 @@ One paste per CLI run. `load` does the whole load in that one connection. Keep n
 ## 3. Step 0: NAND backup (before anything else)
 
 > [!WARNING]
-> **Do not trust a NAND backup made with the current `dump-nand-full.js`** (found by porcherie, [justjake/x70view#3463](https://github.com/justjake/x70view/pull/3463#issuecomment-8026999474), confirmed on our own dumps on 2026-12-24). It has two bugs:
-> - A 31-page read that crosses a 64-page block edge returns wrong pages after the edge while reporting success. Our two dumps each had 2,975 wrong pages in the firmware area, in the same places, so comparing two dumps does not catch it. Compare the first 20,800 pages with the update file (`FWUP0005.DAT[604:]`, every byte XOR `0xff`).
-> - Pages that return `0x0a` are saved as `0xFF`, but some of them hold real data, including the settings journals.
->
-> A fix is coming. Until then, treat existing dumps as incomplete and write nothing to NAND.
+> **Dumps made with `dump-nand-full.js` before 2026-12-26 are wrong** (found by porcherie, [justjake/x70view#3463](https://github.com/justjake/x70view/pull/3463#issuecomment-8026999474)). That version read across 64-page block edges and saved the `0x0a` pages as `0xFF`. Our two dumps from that time each had 2,975 wrong pages in the firmware area, in the same places, so comparing them caught nothing. The script in this repository has both fixes (#1). Make a new backup with it and throw the old ones away.
 
 A brick is permanent on the X-T1. Take a full NAND backup and validate it before you run any code on the camera. The loader never writes flash, and neither should you.
 
@@ -101,7 +98,7 @@ A brick is permanent on the X-T1. Take a full NAND backup and validate it before
    - for each batch of up to 31 pages, never across a 64-page block edge, points `vtable[3]` at the stub, sends Research(0x10), restores `vtable[3]` at once, and reads the pages back from `0x41d40000` in packets of 248 bytes.
 
    `vtable[3]` and the debug byte are restored again in a `finally`. The script never calls a NAND write or erase routine.
-4. It took about 86 minutes on our camera. If it freezes or stops, pull the battery, reconnect, paste again and choose the **same** file: it resumes from the last complete page.
+4. It took about 26 minutes per read on our camera, in service mode, on one battery. If it freezes or stops, pull the battery, reconnect, paste again and choose the **same** file: it resumes from the last complete page.
 5. At the end it reports `DUMP COMPLET` (complete) and downloads `nand-dump-summary.json`. Page 0 must start with `55 AA FF 00 67 45 23 01` (the `magic: "OK"` field). When a read returns a non-zero status (`0x0a` on this camera), the page is read again alone, with a marker in the buffer first, and its bytes are **kept** if the read filled the page: some of these pages hold real data. They are listed in `statusPages`. A page that is still not filled after a second try is lost: it is written as `0xFF`, listed in `badPages`, and the dump is reported incomplete (`ok: false`).
 
 **Validate with a second, independent read.** Run the script again into a **new** file, ideally on another day, then compare:
@@ -110,7 +107,19 @@ A brick is permanent on the X-T1. Take a full NAND backup and validate it before
 node usbloader/nand-compare.ts xt1-nand-A.bin xt1-nand-B.bin
 ```
 
-It classifies each 2048-byte page as identical, erased on one side, or data that differs. The backup is valid when both files are 134,217,728 bytes, both carry the page-0 magic, and **no** page holds different data on both sides (`VALIDATED`, exit 0). Some pages may legitimately be "erased on one side": the firmware rotates settings and log blocks. Our two reads a week apart gave 65,164 identical pages, 372 written-versus-erased pages in a few late blocks, and 0 data differences.
+It classifies each 2048-byte page as identical, erased on one side, or data that differs. It reports `VALIDATED` (exit 0) when both files are 134,217,728 bytes, both carry the page-0 magic, and **no** page holds different data on both sides.
+
+**Also compare pages 0 to 20,799 with the update file.** Two reads can be wrong in the same places, as ours were before the fix. Those pages must equal `FWUP0005.DAT[604:]` with every byte XOR `0xff`: 0 differences, in each read.
+
+**The settings journals change between reads.** Now that the `0x0a` pages are kept, the settings journals are in the dump, and the camera writes to them each time it powers on. Two reads separated by a battery pull can therefore differ there, and `nand-compare.ts` then reports `NOT VALIDATED`. On our camera (2026-12-29), three reads in a row differed only in blocks 891 to 954: 3 pages between the first and second read, 6 between the second and third, 7 between the first and third. Some pages went from erased to data as the journal grew, and two pages changed at every power-on.
+
+So, before you rely on a backup:
+- every difference must be at page 20,864 or later, inside the settings journal blocks;
+- a single difference in pages 0 to 20,863 means the read is wrong;
+- when the journals differ, make a third read and check that only the same blocks move;
+- the `statusPages` lists in the summaries should be identical.
+
+The journal pages that move are not a fault of the read: they record what the camera last saved. If you ever restore, take them from the most recent read.
 
 Keep both files and their SHA-256 off the camera, in two places.
 
