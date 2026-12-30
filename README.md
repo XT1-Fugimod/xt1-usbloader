@@ -16,13 +16,14 @@ Building the image natively on Windows (no WSL): https://github.com/XT1-Fugimod/
 | `usbloader/browser-relay.ts`, `relay.ts` | The camera transport: the dev page relays single packets between WebUSB and the CLI over loopback HTTP. All loader logic stays in the CLI. |
 | `usbloader/bridge.ts`, `bridge-write.ts` | SD card bridge stages (x70view #4129/#4140): `bridge-facts` reads only; `bridge-test` (RAM only, `--yes-bridge-test`) restarts the bridge from RAM; `bridge-write` (also `--yes-sd-write`) writes one SD sector outside every partition, reads it back and restores it. Power the camera off and on afterwards. |
 | `usbloader/bridge-ram-test/`, `bridge-write-test/` | The two RAM test images (built from unchanged x70view sources; `bridge-write-test/build.ts` rebuilds it reproducibly with GCC 4.6.4, set `XT1_TOOLCHAIN`). |
+| `usbloader/restore-settings.ts` | Restores the camera's own settings after a factory reset. **The only tool here that can write to the NAND**, and only with `--yes-write-nand` (section 8). |
 | `usbloader/nand-compare.ts` | Offline comparison of two NAND reads (step 0). |
 | `usbloader/load-all.sh`, `watch.sh` (+ `.cmd` for Windows) | Launchers for `load` and `watch`. |
 | `usbloader/test/` | Offline tests on synthetic data and a simulated camera. |
 
 ## 1. Scope
 
-**RAM only.** Nothing is ever written to NAND or flash. The loader writes:
+**RAM only.** The loader never writes to NAND or flash. One separate tool can, `restore-settings.ts` with `--yes-write-nand` (section 8). The loader writes:
 - the image regions into DRAM: `0x01d40000` (size up to `0x188000`) and the spill region `0x3ff78000..0x3ffcf000`. **Check that the spill file ends below `0x3ffcf000`** (`0x3ff78000` + size of `region-3ff78000.bin`): a spill reaching `0x3ffeff62` made the camera drop USB during the upload (2026-12-15);
 - a small stub, its parameter block and a signature word in scratch DRAM;
 - `vtable[3]` at `0x0175cbc8`, for the duration of one Research(0x10) call, restored in a `finally` and read back;
@@ -88,7 +89,7 @@ One paste per CLI run. `load` does the whole load in that one connection. Keep n
 > [!WARNING]
 > **Dumps made with `dump-nand-full.js` before 2026-12-26 are wrong** (found by porcherie, [justjake/x70view#3463](https://github.com/justjake/x70view/pull/3463#issuecomment-8026999474)). That version read across 64-page block edges and saved the `0x0a` pages as `0xFF`. Our two dumps from that time each had 2,975 wrong pages in the firmware area, in the same places, so comparing them caught nothing. The script in this repository has both fixes (#1). Make a new backup with it and throw the old ones away.
 
-A brick is permanent on the X-T1. Take a full NAND backup and validate it before you run any code on the camera. The loader never writes flash, and neither should you.
+A brick is permanent on the X-T1. Take a full NAND backup and validate it before you run any code on the camera. The loader never writes flash, and neither should you (section 8 is the one exception).
 
 1. Connect the camera in the diagnostic USB session the fujimod page uses. We ran the dump in service mode. Use a full battery.
 2. Open the dev page, F5, F12, and paste the **whole** content of `nand-dump/dump-nand-full.js` into the console.
@@ -273,7 +274,53 @@ Known, stock behaviour, not caused by the mods:
 - **Orientation sensor.** Opening the diagnostic USB class (the object whose `vtable[3]` we use) sends message `0x3701`, which stops the orientation sensor. Closing the class does not send the restart message `0x3700`. EVF auto-rotation therefore stays frozen until a full power-off, even after you unplug. We saw it with stock firmware too.
 - **Effect processing** takes 5–10 s with many effects (LED on). Before the effect arena moved to the libc heap (in #3697), switching to playback or the EVF during that time froze the camera. That is fixed in the current image. Waiting for the LED is still the safest.
 
-## 8. Known limits
+## 8. Restore settings after a factory reset
+
+The OFF switch in service mode can reset the camera to factory settings. The camera saves its settings as a journal of small records, so the ones from before the reset are often still there. `usbloader/restore-settings.ts` finds them and lets the camera save them again.
+
+> [!WARNING]
+> **With `--yes-write-nand` this writes to the NAND**, through the camera's own save routines. It has worked once, on one camera (2026-12-24, [x70view#3463](https://github.com/justjake/x70view/pull/3463#issuecomment-8029211046)). That run used an earlier version of this tool, in a browser page. This command-line version has only run against a simulated camera. Make and validate a full NAND backup first (step 0).
+
+**Don't wait.** The main journal keeps only the last 31 to 62 records, and normal use adds new ones.
+
+1. Pull the battery, put it back, and start **service mode**, as for the NAND backup. Always start from a battery pull: the tool places its programs in the same scratch memory as the loader and the dump script.
+2. List the records. This only reads the storage:
+
+   ```sh
+   node usbloader/restore-settings.ts list
+   ```
+
+   Paste the printed line in the dev page, as in section 2. A factory reset is a big step in both journals, and after it C1 to C7 are all the same. On our camera it changed 70 bytes of the main settings. Normal use changed up to 40 at a time, so look for the biggest step. If you are not sure which record is the right one, stop there. Note the last record **before** the reset, for each journal:
+
+   ```
+   C1 to C7 (restore with --custom <record>)
+         4    5 bytes changed
+         5   42 bytes changed  C1 to C7 all the same, as after a reset  <- now
+   ```
+
+3. Check, still without saving anything. `--custom` and `--main` also work alone. F5 in the dev page before each new paste:
+
+   ```sh
+   node usbloader/restore-settings.ts restore --custom 4 --main 3844
+   ```
+
+4. Restore, with a full battery and the cable left alone:
+
+   ```sh
+   node usbloader/restore-settings.ts restore --custom 4 --main 3844 --yes-write-nand
+   ```
+
+5. **Pull the battery.** Don't use the OFF switch in service mode. Then start the camera normally and check your settings.
+
+**What it does.** Every run first checks the firmware code it calls, then copies the journal blocks it finds to `xt1-private/logs/settings-<date>/`. Before a save it checks the free space, and that the camera would save exactly the chosen record. After each save it reads those blocks back and compares every byte. It stops at the first surprise and never repeats a save.
+
+**Good to know**
+- The main settings include the file numbering, which goes back to its old value. The clock is not restored.
+- If the tool says a save is **not certain**, wait one minute, pull the battery, and don't run it again. Open an issue with the log. The backup files hold your settings, so don't attach those.
+- If an append fails, the firmware tries the next journal block and can erase it. The backup is a raw copy of the blocks. This tool can't restore from it.
+- The tool refuses when the current journal block is full, because the next save would erase the older one. It then says whether the record you chose would survive. The main journal has 31 records per block, seen on a camera. For C1 to C7 the limit of 127 comes from reading the firmware, not from a camera.
+
+## 9. Known limits
 
 - **RAM only, so not persistent.** Reload after every battery pull (about 5 minutes). After OFF/ON, the RAM holds a partial state: pull the battery.
 - Validated on **one** X-T1 body, firmware 5.52. The loader refuses images built for another firmware.
@@ -281,7 +328,7 @@ Known, stock behaviour, not caused by the mods:
 - **Fn FILM SIMULATION** stepping through all 21 films (#3698): validated on our camera with the rebased build. A JPEG taken on the first added film records FilmMode `0xf100`.
 - **Transport speed.** Transfers are single packets (≤ 248 bytes read, ≤ 256 written), through a browser page. `upload` alone is about 7,000 writes.
 - **Emulator coverage.** The fujimod emulator has no USB path. Our warm-load rehearsal used a private emulator harness that is not included here. The offline tests (`npm test`) use a simulated camera.
-- **Tests.** `npm test` runs 68 tests: 3 are skipped unless you set `USBLOADER_IMAGE` and `USBLOADER_STOCK_UNITS`, or have `clang` and `llvm-objcopy` (or `LLVM_BIN`) for the stub-encoding check. `npm run typecheck` runs `tsc` (install with `npm install` first).
+- **Tests.** `npm test` runs 100 tests: 3 are skipped unless you set `USBLOADER_IMAGE` and `USBLOADER_STOCK_UNITS`, or have `clang` and `llvm-objcopy` (or `LLVM_BIN`) for the stub-encoding check. `npm run typecheck` runs `tsc` (install with `npm install` first).
 
 ## License
 
